@@ -1,0 +1,18 @@
+services:
+  game-profiler:
+    build: .
+    ports:
+      - "127.0.0.1:${UI_PORT:-8767}:8766"
+    environment:
+      # Time limit in seconds for reading the history.
+      EXTRACT_HISTORY_TIMEOUT: ${EXTRACT_HISTORY_TIMEOUT:-3600}
+      # Time limit (seconds) and file limit for judging code line by line.
+      GAME_BLAME_TIMEOUT: ${GAME_BLAME_TIMEOUT:-1800}
+      GAME_BLAME_MAX_FILES: ${GAME_BLAME_MAX_FILES:-5000}
+      # Set to 1 only for a Subversion server whose certificate you have verified yourself.
+      SVN_TRUST_SERVER_CERT: ${SVN_TRUST_SERVER_CERT:-}
+    volumes:
+      - ./outputs:/app/outputs
+      - ${LOCAL_SVN_WORKINGCOPIES_DIR:-./svn-workingcopies}:/data/svn-workingcopies:ro
+      - ${LOCAL_PLASTIC_WORKSPACES_DIR:-./plastic-workspaces}:/data/plastic-workspaces:ro
+    restart: unless-stopped

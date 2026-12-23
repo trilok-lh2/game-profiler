@@ -1,0 +1,14 @@
+.env
+__pycache__/
+*.py[cod]
+.venv/
+.tools/
+.DS_Store
+
+# Run outputs and customer working copies (never publish customer data)
+outputs/raw-extracts/*
+!outputs/raw-extracts/.gitkeep
+svn-workingcopies/*
+!svn-workingcopies/.gitkeep
+plastic-workspaces/*
+!plastic-workspaces/.gitkeep

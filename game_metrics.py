@@ -1,0 +1,906 @@
+"""LoC metrics for game codebases: every code file goes in exactly one bucket.
+
+    total_loc = third_party_loc + generated_loc + handwritten_loc
+
+Lines are always scc "Code" lines (no blanks, no comments), so the three buckets add up exactly. The first
+matching rule wins, in this order: third party, generated, handwritten. Everything is decided by fixed rules on
+paths, manifests and file headers; no LLM is involved, and the same files always give the same numbers.
+
+"Handwritten" means the project's own source. It can include AI-written code: see ``ai_evidence.py``.
+
+What this module does that a plain scc run does not:
+  * shaders (.shader .hlsl .usf .ush .cginc .compute ...) are counted, scc skips them by default;
+  * committed files are counted even when a .gitignore / .ignore / .sccignore would hide them;
+  * UTF-16 source (common in Unreal and Visual Studio projects) is converted to a scratch UTF-8 copy first,
+    because scc treats it as binary;
+  * data files (JSON, XML, INI, YAML ...) are reported on their own, not mixed into the code.
+
+Folder names that often hold the studio's own code (``Assets/Plugins``, Unreal ``Plugins``, ``SDK``) never decide a
+bucket. They are only totalled as ``review_loc``.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Iterable
+
+RULES_VERSION = "game-1.6"
+
+THIRD_PARTY = "third_party"
+GENERATED = "generated"
+HANDWRITTEN = "handwritten"
+BUCKETS = (THIRD_PARTY, GENERATED, HANDWRITTEN)
+
+VCS_DIRS = {".git", ".hg", ".svn", ".plastic", ".plastic4"}
+
+# Extensions scc does not know, counted with the rules of a language that shares their comment syntax.
+SHADER_EXTS = ("shader", "hlsl", "hlsli", "usf", "ush", "cginc", "compute", "fx", "fxh", "gdshader", "raytrace")
+COUNT_AS = ",".join(f"{ext}:C" for ext in SHADER_EXTS)
+SHADER_LANGUAGE = "Shader"
+
+# scc languages that are content, configuration or documentation rather than code.
+DATA_LANGUAGES = {
+    "json", "jsonc", "json5", "jsonl", "xml", "xml schema", "ini", "yaml", "toml", "csv", "markdown", "plain text",
+    "license", "svg", "msbuild", "properties file", "gitignore", "ignore", "restructuredtext", "asciidoc", "org",
+    "tex", "document type definition", "extensible stylesheet language transformations", "patch", "docker ignore",
+    "systemd", "visual studio solution", "gettext translation", "po file", "module-definition",
+    "macromedia extensible markup language", "xaml",
+}
+
+# Text source extensions checked for UTF-16. Kept wide: a miss here is a file silently not counted.
+SOURCE_EXTS = {
+    ".cs", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".m", ".mm", ".java", ".kt",
+    ".swift", ".js", ".jsx", ".ts", ".tsx", ".lua", ".py", ".gd", ".rs", ".go", ".as", ".uc", ".uci", ".hx", ".boo",
+    ".vb", ".fs", ".rb", ".php", ".pl", ".sh", ".bat", ".ps1", ".sql", ".glsl", ".vert", ".frag", ".geom", ".comp",
+    ".metal", ".wgsl", *(f".{e}" for e in SHADER_EXTS),
+}
+
+# ── third-party evidence ────────────────────────────────────────────────────
+
+THIRD_PARTY_DIRS = {
+    "thirdparty", "third_party", "third-party", "third party", "3rdparty", "3rd_party", "3rd-party", "3rd party",
+    "vendor", "vendors", "extern", "external", "externals", "node_modules", "packagecache", "site-packages",
+    ".venv", "venv",
+}
+# General libraries any project can contain. Left out because games use the words themselves: boost, bootstrap, harmony.
+GENERAL_LIBRARY_DIRS = {
+    # C and C++
+    "abseil", "abseil-cpp", "googletest", "gtest", "gmock", "googlemock", "catch2", "doctest", "sqlite", "sqlite3",
+    "eigen", "eigen3", "glm", "fmtlib", "libevent", "libuv", "libzmq", "zeromq", "grpc", "curl", "expat", "libexpat",
+    "libxml2", "pcre", "pcre2", "icu", "libiconv", "bzip2", "liblzma", "minizip", "miniz", "brotli", "libsodium",
+    "cryptopp", "libtomcrypt", "jsoncpp", "yaml-cpp", "rapidxml", "cjson", "lodepng", "libwebp", "libtiff", "giflib",
+    "opencv", "opencv2", "harfbuzz", "wxwidgets", "pybind11", "xxhash", "mimalloc", "jemalloc", "tbb", "nanosvg", "stb",
+    # C#
+    "log4net", "nlog", "nunit", "sharpziplib", "icsharpcode.sharpziplib", "dotnetzip", "ionic.zip", "protobuf-net",
+    "restsharp", "litjson", "minijson", "simplejson", "sharpdx", "opentk", "websocket-sharp", "mono.cecil",
+    # web pages and tools next to the game
+    "jquery", "jquery-ui", "lodash", "font-awesome", "fontawesome", "angularjs", "ckeditor", "tinymce", "codemirror",
+    "bower_components",
+    # C and C++: scripting and data
+    "duktape", "quickjs", "mujs", "jerryscript", "chaiscript", "sol2", "luabind", "luabridge", "lua-cjson",
+    "luasocket", "luafilesystem", "mruby", "msgpack", "msgpack-c", "capnproto", "libconfig", "inih", "simpleini",
+    "toml11", "tomlplusplus", "leveldb", "rocksdb", "lmdb", "hiredis",
+    # C and C++: compression, security and network
+    "libzip", "zziplib", "lzma-sdk", "lzmasdk", "lzo", "minilzo", "zlib-ng", "libdeflate", "wolfssl", "boringssl",
+    "libressl", "gnutls", "asio", "websocketpp", "uwebsockets", "cpp-httplib", "miniupnpc", "libnatpmp",
+    "libircclient", "webrtc", "libcef",
+    # C and C++: text, geometry and helpers
+    "utf8cpp", "utfcpp", "fribidi", "sheenbidi", "msdfgen", "msdf-atlas-gen", "freetype2", "freetype-gl", "libusb",
+    "hidapi", "unittest++", "unittestpp", "cppunit", "gflags", "glog", "tclap", "cxxopts", "cli11", "fast_float",
+    "double-conversion", "robin-map", "robin_hood", "unordered_dense", "parallel-hashmap", "concurrentqueue",
+    "readerwriterqueue", "enkits", "taskflow", "eastl", "eabase", "breakpad", "crashpad", "stackwalker", "libunwind",
+    "minhook", "cityhash", "murmurhash", "murmurhash3", "clipper2", "clipperlib", "earcut", "poly2tri",
+    # C#
+    "autofac", "automapper", "castle.core", "ninject", "serilog", "ndesk.options", "npgsql", "sqlite-net",
+    "sqlite4unity3d", "litedb", "csvhelper", "epplus", "npoi", "yamldotnet", "tomlyn", "google.protobuf",
+    "system.reactive", "bouncycastle", "nlua", "moonsharp", "neolua", "jint", "naudio", "nvorbis", "nlayer",
+    "stbimagesharp", "imagesharp", "skiasharp", "0harmony", "jetbrains.annotations", "fluentassertions", "xunit",
+    "nsubstitute", "moq", "utf8json", "smartformat",
+    # Java
+    "okhttp", "okio", "gson", "retrofit", "lwjgl", "lwjgl3", "jbox2d", "kryonet", "joml", "guava", "slf4j", "log4j",
+    "netty",
+    # JavaScript
+    "pixi.js", "pixijs", "three.js", "threejs", "babylonjs", "howler.js", "moment.js", "momentjs", "requirejs",
+    "socket.io", "datatables", "select2", "chart.js", "chartjs", "mathjax", "highlight.js", "ace-builds",
+    "monaco-editor", "swfobject", "modernizr", "cannon.js", "matter-js", "ammo.js", "dat.gui", "gl-matrix",
+    "tween.js", "gsap",
+    # found missing in tests on real games
+    "lcc", "portable-file-dialogs",
+}
+# Libraries that are usually dropped in as single files, wherever they are.
+_LIBRARY_FILE = re.compile(
+    r"(?:^|/)(?:stb_\w+\.[ch]|imstb_\w+\.h|sqlite3(?:ext)?\.[ch]|miniz\.[ch]|tinyxml2?\.(?:h|cpp)|lodepng\.(?:h|c|cpp)"
+    r"|cjson\.[ch]|pugixml\.[ch]pp|pugiconfig\.hpp|xxhash\.[ch]|catch\.hpp|doctest\.h|miniaudio\.h|glad\.[ch]"
+    r"|imgui\.(?:h|cpp)|imgui_(?:demo|draw|tables|widgets|internal|impl_\w+)\.(?:h|cpp)|jquery(?:-ui)?(?:[-.]\d[\w.]*)?\.js"
+    r"|minijson\.cs|simplejson\.cs)$")
+# Game providers. Generic words (Mirror, Spine, Bolt, Photon ...) are in AMBIGUOUS_DIRS instead: a game can easily have
+# its own folder with that name.
+KNOWN_PACKAGE_DIRS = {
+    "fmod", "fmodstudio", "wwise", "aksoundengine", "criware", "demigiant", "dotween", "dotweenpro",
+    "photonunitynetworking", "photonlibs", "photonrealtime", "photonchat", "textmesh pro", "textmeshpro", "sirenix",
+    "odin inspector", "cinemachine", "zenject", "extenject", "unirx", "unitask", "newtonsoft.json", "json.net",
+    "leantween", "ngui", "playmaker", "steamworks.net", "steamworkssdk", "googleplaygames", "googlemobileads",
+    "facebooksdk", "appsflyer", "astarpathfindingproject", "easy save 3", "naughtyattributes", "dissonance",
+    "eossdk", "eos-sdk", "imgui", "dear imgui", "rapidjson", "nlohmann", "glfw", "sdl2", "bullet3", "box2d",
+    "physx", "assimp", "freetype", "zlib", "libpng", "openssl", "cocos2d", "cocos2d-x", "asset store tools",
+    "assetstoretools", "behavior designer", "rewired", "amplifyshadereditor", "oculus", "steamvr",
+    # Unity Asset Store publishers and products
+    "moremountains", "opsive", "pixel crushers", "pixelcrushers", "hutonggames", "rootmotion", "febucci", "doozy",
+    "doozyui", "i2 localization", "i2localization", "magicacloth", "magicacloth2", "dynamicbone", "animancer",
+    "easytouch", "easytouchbundle", "invector-3rdpersoncontroller", "procedural worlds", "vegetation studio",
+    "vegetation studio pro", "unistorm", "kriptofx", "hovl studio", "epic toon fx", "jmo assets", "synty",
+    "syntystudios", "polygonal mind", "amplifyimpostors", "amplifyocclusion", "highlightplus", "best http",
+    "besthttp", "fishnet", "photonvoice", "photonfusion", "vcontainer", "messagepack", "fullserializer",
+    "triangle.net", "leantouch", "leanpool", "kinematiccharactercontroller",
+    # online services, advertising and analytics
+    "playfabsdk", "playfabeditorextensions", "maxsdk", "externaldependencymanager", "playservicesresolver",
+    "discord_game_sdk", "discord-rpc", "easyanticheat", "battleye",
+    # C and C++ libraries
+    "sdl3", "sdl_image", "sdl_mixer", "sdl_ttf", "sdl_net", "glew", "glad", "openal-soft", "libogg", "libvorbis",
+    "libcurl", "luajit", "tinyxml", "tinyxml2", "pugixml", "joltphysics", "recastnavigation", "enet", "raknet",
+    "slikenet", "spdlog", "angelscript", "freeimage", "libjpeg", "libjpeg-turbo", "jpeg-6", "jpeg-6b", "lz4", "zstd",
+    "directxtk", "directxtex", "meshoptimizer", "miniaudio", "speedtree", "scaleform", "havok", "ffmpeg", "libtheora",
+    "steamworks_sdk", "steamworks sdk", "mbedtls", "libwebsockets", "protobuf", "flatbuffers",
+    # Unity: code, editor and AI tools
+    "photon unity networking", "mirrornetworking", "zstring", "memorypack", "messagepipe", "odinserializer",
+    "odin serializer", "odin validator", "yarnspinner", "yarn spinner", "adventure creator", "adventurecreator",
+    "corgiengine", "topdownengine", "infiniterunnerengine", "behaviordesigner", "emerald ai", "nodecanvas",
+    "flowcanvas", "paradoxnotion", "xnode", "naninovel", "articy", "ingamedebugconsole", "srdebugger", "stompyrobot",
+    "tayx", "lunarconsole", "loxodon", "xlua", "tolua", "sluaunity", "hybridclr", "ilruntime", "opencvforunity",
+    "probuilder", "progrids", "polybrush",
+    # Unity: visuals, terrain and animation
+    "microsplat", "megasplat", "crestocean", "stylizedwater2", "stylized water 2", "cozy weather", "weathermaker",
+    "weather maker", "enviro3", "curvysplines", "dreamteck", "bansheegz", "easyroads3d", "meshbaker", "gpuinstancer",
+    "the vegetation engine", "quickoutline", "quick outline", "final ik", "finalik", "puppetmaster",
+    "fimpossible creations", "umotioneditor", "veryanimation", "live2d", "spine-unity", "spine-csharp", "spine-cpp",
+    "spine-c", "dragonbones", "anima2d", "puppet2d", "tk2d", "tk2droot", "2dtoolkit", "supertiled2unity",
+    "tiled2unity", "univrm", "unigltf", "gltfast", "gltfutility", "trilib", "trilib2",
+    # Unity: interface, sound, video and phones
+    "unity-ui-extensions", "unity ui extensions", "enhancedscroller", "superscrollview", "textanimator",
+    "text animator", "supertextmesh", "trueshadow", "softmaskforugui", "nicevibrations", "nice vibrations",
+    "masteraudio", "darktonic", "dark tonic", "koreographer", "avprovideo", "avpro video", "zfbrowser", "vuplex",
+    "uniwebview", "nativegallery", "nativeshare", "nativefilepicker", "simplefilebrowser", "voxelbusters",
+    "easymobile",
+    # networking, stores and VR
+    "kcp2k", "litenetlib", "riptidenetworking", "lidgren", "lidgren.network", "darkrift", "forgenetworking", "mlapi",
+    "smartfoxserver", "sfs2x", "normcore", "nakama", "colyseus", "facepunch.steamworks", "heathen engineering",
+    "epiconlineservices", "gamenetworkingsockets", "steamnetworkingsockets", "yojimbo", "openvr", "openxr-sdk",
+    "vrtk", "hurricanevr", "mrtk", "microsoft.mixedreality.toolkit", "vrcsdk", "udonsharp", "vuforia", "easyar",
+    # Unreal and Godot plugins
+    "vrexpansionplugin", "voxelplugin", "ultradynamicsky", "cesiumforunreal", "runtimemeshcomponent",
+    "advancedsessionsplugin", "advancedsteamsessions", "unlua", "puerts", "sluaunreal", "varest", "dialogic",
+    "dialogue_manager", "gdunit4", "terrain_3d", "phantom_camera", "godot-jolt", "godotsteam", "beehave", "limboai",
+    "godot-cpp", "zylann.terrain", "zylann.hterrain",
+    # engines, physics and rendering
+    "irrlicht", "irrlichtmt", "bgfx", "bimg", "raylib", "sfml", "love2d", "libgdx", "monogame", "fna", "nuklear",
+    "imguizmo", "implot", "rmlui", "librocket", "cegui", "mygui", "noesisgui", "optick", "easy_profiler", "renderdoc",
+    "vulkanmemoryallocator", "vulkan-headers", "volk", "glslang", "spirv-cross", "spirv-headers", "spirv-tools",
+    "spirv-reflect", "shaderc", "directxmesh", "uvatlas", "nvapi", "ags_lib", "fidelityfx", "fidelityfx-sdk",
+    "ffx_fsr2", "basis_universal", "ktx-software", "libktx", "astc-encoder", "astcenc", "libsquish", "compressonator",
+    "etcpak", "tinyobjloader", "tinygltf", "cgltf", "fbxsdk", "openfbx", "ufbx", "draco", "openexr", "tinyexr",
+    "gl3w", "freeglut", "sdl_gfx", "sdl2_image", "sdl2_mixer", "sdl2_ttf", "sdl2_net", "bulletphysics",
+    "reactphysics3d", "openvdb", "opensubdiv", "flecs", "entt", "rvo2", "fastnoise", "fastnoiselite", "libnoise",
+    "mikktspace", "xatlas", "ozz-animation", "v-hacd", "vhacd", "mojoshader", "physfs", "physicsfs",
+    # sound and video
+    "openal", "libopus", "opusfile", "libflac", "dr_libs", "minimp3", "mpg123", "libmad", "libsndfile",
+    "libsamplerate", "soloud", "libmodplug", "libxmp", "libvpx", "libaom", "dav1d", "binksdk", "steamaudio",
+    "speexdsp", "rnnoise", "kissfft", "pffft",
+    # found missing in tests on real games
+    "discordgamesdk", "_mkglow", "mkglow", "gamespy", "streflop",
+}
+# "SDL2-2.0.14", "zlib_1.2.11": the same library with its version in the folder name.
+_FOLDER_VERSION = re.compile(r"[-_. ]v?\d+(?:\.\d+)+[a-z]?$")
+# Namespaces that only the provider's own source declares; found wherever the files were moved to. Teams write their own
+# PlayMaker actions in HutongGames.PlayMaker.Actions, so that one is left out.
+_PROVIDER_NAMESPACE = re.compile(
+    r"^[ \t]*namespace[ \t]+(?:DG\.(?:Tweening|DemiLib|DemiEditor|DOTweenEditor)|HutongGames\.PlayMaker(?!\.Actions)|MoreMountains"
+    r"|Opsive|PixelCrushers|Sirenix|Photon\.(?:Pun|Realtime|Chat|Voice)|ExitGames|RootMotion|Febucci|Doozy|TMPro|Cinemachine"
+    r"|Zenject|UniRx|Cysharp\.Threading|VContainer|Newtonsoft\.Json|MessagePack|FullSerializer|FMODUnity|FMOD|AK\.Wwise|CriWare"
+    r"|Spine\.Unity|FishNet|BestHTTP|I2\.Loc|ES3Internal|Rewired|KinematicCharacterController|MagicaCloth2?|Animancer"
+    r"|BehaviorDesigner|AmplifyShaderEditor|AmplifyImpostors|HighlightPlus|Lean\.(?:Touch|Pool)|Steamworks|Valve\.VR"
+    r"|PlayFab|Firebase|GameAnalyticsSDK|GoogleMobileAds|AppsFlyerSDK|Facebook\.Unity|UnityStandardAssets)(?![\w])", re.M)
+# Epic is missing on purpose: Unreal's templates put its copyright line into the team's own new files.
+_PROVIDER_COPYRIGHT = re.compile(
+    r"(?:copyright|\(c\)|\u00a9)[^\n]{0,40}?\b(?:Audiokinetic|Firelight Technologies|Unity Technologies|NVIDIA|Exit Games"
+    r"|Demigiant|Esoteric Software|CRI Middleware|Facebook Technologies|Khronos Group|RAD Game Tools|Havok|Sirenix"
+    # authors of widely copied libraries: zlib, JPEG, SDL, Lua, Ogg/Vorbis, curl, Box2D, Bullet, RapidJSON
+    r"|Jean-loup Gailly|Mark Adler|Thomas G\. Lane|Sam Lantinga|Lua\.org|Xiph\.Org|Daniel Stenberg|Erin Catto"
+    r"|Erwin Coumans|Milo Yip|Silicon Graphics|Info-ZIP|Gilles Vollant|Sun Microsystems|Free Software Foundation"
+    r"|Stefan Gustavson|Stephan M\. Bernsee|Michael Kremmel|GameSpy Industries|Andrei Alexandrescu)\b"
+    r"|copyright notice in lua\.h|by the Xiph\.Org Foundation", re.I)
+# Apple library bundles, Photon's products in its own folder, and where Unity's package manager unpacks a package's samples: Assets/Samples/<name>/<version>/.
+_BUNDLED = re.compile(r"\.(?:xc)?framework/|(?:^|/)assets/samples/[^/]+/\d+\.\d+[^/]*/|(?:^|/)photon/(?:fusion|quantum|photon)[^/]*/")
+_NAMESPACE = re.compile(r"^[ \t]*namespace[ \t]+([A-Za-z_]\w*)", re.M)
+OWN_NAMESPACE_SHARE = 0.30  # a namespace on this share of the team's C# lines is the team's
+NAME_RULES = {"known package folder", "general library folder", "general library file"}
+HEADER_LINES = 40
+MAIN_FOLDER_SHARE = 0.50  # a licensed folder with this much of the project's code is the game, not a library
+_HOLDER = re.compile(r"copyright(?:text)?[ \t:]*(?:(?:\(c\)|\u00a9)[ \t]*)?((?:[\d,\-\u2013 \t]|present|by\b)*[^\W\d_][^\n]*)", re.I)
+_LICENCE_FILE = re.compile(r"(?:un)?licen[sc]e|copying|copyright", re.I)
+# Rules that say who published the code, not who wrote it: the team's own copyright line overrules them.
+LICENCE_RULES = {"asset provider's copyright line", "open-source licence file", "outside Unity package"}
+TEAM_HOLDER_SHARE = 0.10  # a copyright holder named on this share of the team's lines is the team
+OWN_LICENCE_SHARE = 0.30  # above this share of the remaining lines, the licence is the project's own
+_OPEN_LICENCE_TEXT = re.compile(
+    r"(?P<mit>permission is hereby granted,? free of charge|(?:released|licensed|distributed) under (?:the )?(?:terms of the )?MIT\b)"
+    r"|(?P<zlib>permission is granted to anyone to use this software)"
+    r"|(?P<bsd>redistribution and use in source and binary forms)"
+    r"|(?P<apache>licensed under the apache license)"
+    r"|(?P<boost>distributed under the boost software license)"
+    r"|(?P<mpl>subject to the terms of the mozilla public license)", re.I)
+AMBIGUOUS_DIRS = {
+    "plugins", "sdk", "sdks", "lib", "libs", "library", "libraries", "packages", "mirror", "spine", "bolt", "photon",
+    "obi", "lua", "standard assets", "samples", "imported",
+    # Services: the folder is as often the team's own wrapper as the provider's code.
+    "firebase", "gameanalytics", "applovin", "ironsource", "levelplay", "unityads", "chartboost", "vungle", "adcolony",
+    "onesignal", "playfab",
+}
+# Technologies teams often write their own layer for, in a folder with the same name ("Audio/OpenAL", "Physics/PhysX").
+OFTEN_WRAPPED = {
+    "sdl2", "sdl3", "glfw", "openal", "physx", "box2d", "havok", "joltphysics", "fmod", "wwise", "criware", "oculus", "steamvr",
+    "openvr", "ffmpeg", "imgui", "dear imgui", "irrlicht", "sfml", "raylib", "monogame", "libgdx", "fna", "love2d", "bgfx",
+    "nakama", "colyseus", "physfs", "entt", "flecs", "speedtree", "scaleform", "renderdoc", "steamaudio", "easyanticheat",
+    "battleye", "nvapi", "fidelityfx", "enet", "raknet", "freetype", "assimp", "zlib", "lz4", "zstd", "libpng", "openssl",
+    "vuforia", "easyar", "xlua", "live2d", "noesisgui", "angelscript", "luajit", "protobuf", "flatbuffers", "unlua",
+    "rmlui", "nuklear", "volk", "draco", "appsflyer", "discord-rpc", "eossdk", "googleplaygames", "googlemobileads",
+    "yojimbo", "openvdb", "optick", "darkrift", "mlapi", "litenetlib", "mrtk", "cegui",
+    "gamespy",
+}
+# Folders that hold libraries, and what a copied library brings along. Build files are not on the list: every module of
+# a team's own code has them too.
+OWN_FOLDERS = {"scripts", "test", "tests"}  # below these, a library's name is often on code that only uses it
+LIBRARY_HOLDERS = {"lib", "libs", "library", "libraries", "plugins", "addons", "contrib", "deps", "dep", "dependencies",
+                   "sdk", "sdks", "middleware", "packages", "imported", "submodules"}
+_LIBRARY_PAPERS = re.compile(r"^(?:licen[sc]e|copying|copyright|changelog|changes|authors|configure)(?:[-._].*)?$|^include$", re.I)
+UNITY_PACKAGE_PREFIXES = ("com.unity.", "com.google.", "com.facebook.", "com.demigiant.", "com.cysharp.",
+                          "com.valvesoftware.", "com.epicgames.", "com.meta.", "com.oculus.")
+UPLUGIN_VENDORS = re.compile(r"epic games|audiokinetic|firelight|nvidia|valve|wwise|criware", re.I)
+# A licence file this high up describes the project itself, not one component inside it.
+_PROJECT_LEVEL_DIRS = {"", "assets/", "source/", "src/", "packages/", "scripts/", "plugins/", "game/", "client/", "server/"}
+
+# ── generated evidence ──────────────────────────────────────────────────────
+
+GENERATED_NAME = re.compile(
+    r"(\.g\.cs$|\.g\.i\.cs$|\.designer\.cs$|\.generated\.[a-z+]+$|\.gen\.[a-z+]+$|_generated\.(h|cs|py|ts)$"
+    r"|_pb2(_grpc)?\.py$|\.pb\.(h|cc|go|cs)$|\.grpc\.cs$|(^|/)moc_[^/]+\.cpp$|(^|/)qrc_[^/]+\.cpp$"
+    r"|\.assemblyattributes\.cs$|(^|/)assemblyinfo\.cs$|\.min\.(js|css)$)",
+    re.I,
+)
+_GENERATED_HEADER = re.compile(
+    r"<auto-?generated|\bauto-?\s?generated\b|automatically generated|@generated\b|generated by a tool"
+    r"|generated code exported from unrealheadertool|\bgenerated by \S+\.(?:py|pl|lua|rb|js|sh|php)\b",
+    re.I,
+)
+_DO_NOT_EDIT = re.compile(r"\bDO NOT (?:EDIT|MODIFY)\b")  # upper case on purpose: prose uses lower case
+# What Unity's Shader Graph writes into the shader code it exports.
+_SHADER_EXPORT = re.compile(r"\"ShaderGraphShader\"\s*=\s*\"true\"|^\s*// GraphKeywords:|^\s*// Graph Functions\s*$", re.M)
+_HEADER_BYTES = 2048
+MINIFIED_LINE_BYTES = 255
+MINIFIED_MIN_BYTES = 5_000
+
+# Engine folder -> build output that only means "generated" next to that engine's project file.
+ENGINE_OUTPUT_DIRS = {
+    "Unity": {"library", "temp", "obj", "logs", "build", "builds", "memorycaptures"},
+    "Unreal": {"intermediate", "binaries", "deriveddatacache", "saved"},
+    "Godot": {".godot", ".import"},
+}
+
+
+@dataclass
+class CodeFile:
+    path: str  # relative, forward slashes
+    language: str
+    loc: int
+    bucket: str = HANDWRITTEN
+    rule: str = "own source"
+    review: str = ""  # an ambiguous folder name this file sits under
+
+
+@dataclass
+class Tree:
+    """The classified code files of one checkout, plus what was counted but is not code."""
+
+    root: Path
+    engine: str
+    engine_version: str
+    files: list[CodeFile]
+    data_loc: int = 0
+    utf16_files: int = 0
+    unversioned_skipped: int = 0
+    warnings: list[str] = field(default_factory=list)
+
+    def loc(self, bucket: str | None = None) -> int:
+        return sum(f.loc for f in self.files if bucket is None or f.bucket == bucket)
+
+    def handwritten(self) -> list[CodeFile]:
+        return [f for f in self.files if f.bucket == HANDWRITTEN]
+
+
+# ── engine ──────────────────────────────────────────────────────────────────
+
+
+def detect_engine(tree: Path) -> tuple[str, str, list[tuple[str, str]]]:
+    """``(engine, version, [(engine, project folder)])``. The folder is relative, "" for the tree root."""
+    found: list[tuple[str, str, str]] = []
+    for root, dirs, names in os.walk(tree):
+        dirs[:] = sorted(d for d in dirs if d not in VCS_DIRS)
+        rel = Path(root).relative_to(tree).as_posix()
+        rel = "" if rel == "." else rel
+        if rel.count("/") >= 4:
+            dirs[:] = []
+        for name in sorted(names):
+            low = name.lower()
+            if low == "projectversion.txt" and Path(root).name == "ProjectSettings":
+                text = _head(Path(root, name)).decode("utf-8", "replace")
+                m = re.search(r"m_EditorVersion:\s*(\S+)", text)
+                parent = Path(rel).parent.as_posix()
+                found.append(("Unity", "" if parent == "." else parent, m.group(1) if m else ""))
+            elif low.endswith(".uproject"):
+                m = re.search(rb'"EngineAssociation"\s*:\s*"([^"]*)"', _head(Path(root, name), 65536))
+                version = m.group(1).decode("utf-8", "replace") if m else ""
+                # A source-built engine is recorded as a GUID, which is not a version.
+                found.append(("Unreal", rel, version if re.match(r"^\d+(\.\d+)*$", version) else ""))
+            elif low == "project.godot":
+                found.append(("Godot", rel, ""))
+            elif low.endswith(".yyp"):
+                found.append(("GameMaker", rel, ""))
+            elif low.endswith(".cryproject"):
+                found.append(("CryEngine", rel, ""))
+    if not found:
+        return "unknown", "", []
+    found.sort(key=lambda f: (f[1].count("/") if f[1] else -1, f[1], f[0]))
+    engines = sorted({f[0] for f in found})
+    version = next((f[2] for f in found if f[2]), "") if len(engines) == 1 else ""
+    return "; ".join(engines), version, [(e, d) for e, d, _ in found]
+
+
+# ── counting ────────────────────────────────────────────────────────────────
+
+
+def _head(path: Path, limit: int = _HEADER_BYTES) -> bytes:
+    try:
+        with path.open("rb") as fh:
+            return fh.read(limit)
+    except OSError:
+        return b""
+
+
+def utf16_encoding(head: bytes) -> str:
+    """The UTF-16 flavour of a file from its first bytes, "" when it is not UTF-16."""
+    if head.startswith(b"\xff\xfe") and not head.startswith(b"\xff\xfe\x00\x00"):
+        return "utf-16"
+    if head.startswith(b"\xfe\xff"):
+        return "utf-16"
+    if len(head) >= 32:
+        half = len(head) // 2
+        if head[1::2].count(0) > 0.7 * half and head[0::2].count(0) < 0.05 * half:
+            return "utf-16-le"
+        if head[0::2].count(0) > 0.7 * half and head[1::2].count(0) < 0.05 * half:
+            return "utf-16-be"
+    return ""
+
+
+def read_text(path: Path, limit: int = 4_000_000) -> str:
+    """Source text whatever its encoding; "" when unreadable or larger than ``limit``."""
+    try:
+        if path.stat().st_size > limit:
+            return ""
+        data = path.read_bytes()
+    except OSError:
+        return ""
+    enc = utf16_encoding(data[:_HEADER_BYTES])
+    return data.decode(enc, "replace") if enc else data.decode("utf-8-sig", "replace")
+
+
+def _scc(folder: Path, timeout: int) -> list[tuple[str, str, int]]:
+    """``(relative path, scc language, code lines)`` for every file scc recognises under ``folder``."""
+    if not shutil.which("scc"):
+        raise RuntimeError("scc not found on PATH")
+    base = folder.resolve()
+    proc = subprocess.run(
+        ["scc", "--by-file", "--format", "json", "--no-gitignore", "--no-ignore", "--no-scc-ignore",
+         "--count-as", COUNT_AS, "--exclude-dir", ",".join(sorted(VCS_DIRS)), "."],
+        capture_output=True, text=True, timeout=timeout, cwd=base,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or "scc failed")[-500:])
+    out = []
+    for lang in json.loads(proc.stdout or "[]") or []:
+        for f in lang.get("Files") or []:
+            rel = os.path.normpath(str(f.get("Location") or "")).replace("\\", "/")
+            if rel.rsplit(".", 1)[-1].lower() in SHADER_EXTS:
+                name = SHADER_LANGUAGE
+            else:
+                name = str(lang.get("Name") or "Unknown")
+            out.append((rel, name, int(f.get("Code") or 0)))
+    return out
+
+
+def _count(tree: Path, timeout: int) -> tuple[list[tuple[str, str, int]], int]:
+    """scc over the tree plus a scratch UTF-8 copy of its UTF-16 sources. Returns the rows and the copy count."""
+    rows = {path: (path, lang, loc) for path, lang, loc in _scc(tree, timeout)}
+    converted = 0
+    with tempfile.TemporaryDirectory(prefix="game-utf8-") as tmp:
+        for root, dirs, names in os.walk(tree):
+            dirs[:] = [d for d in dirs if d not in VCS_DIRS]
+            for name in names:
+                if os.path.splitext(name)[1].lower() not in SOURCE_EXTS:
+                    continue
+                path = Path(root, name)
+                if path.is_symlink() or not utf16_encoding(_head(path)):
+                    continue
+                copy = Path(tmp, path.relative_to(tree))
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                copy.write_text(read_text(path, limit=50_000_000), encoding="utf-8")
+                converted += 1
+        if converted:
+            for path, lang, loc in _scc(Path(tmp), timeout):
+                rows[path] = (path, lang, loc)
+    return sorted(rows.values()), converted
+
+
+# ── rules ───────────────────────────────────────────────────────────────────
+
+
+_COMMENT = re.compile(
+    r"/\*.*?(?:\*/|\Z)|--\[\[.*?(?:\]\]|\Z)|\"\"\".*?(?:\"\"\"|\Z)|(?<!:)//[^\n]*|^[ \t]*(?:\#|--|;|')[^\n]*", re.S | re.M)
+
+
+def header_comments(text: str) -> str:
+    """The comments in a file's opening lines. Code is left out: a credits screen names other people's licences too."""
+    return "\n".join(_COMMENT.findall("\n".join(text.splitlines()[:HEADER_LINES])))
+
+
+def copyright_holders(text: str) -> list[str]:
+    """Names on the copyright lines of a text, shortened to two words: "meta platforms" for "(c) 2023 Meta Platforms, Inc."."""
+    out = []
+    for line in _HOLDER.findall(text):
+        name = re.split(r"[(<]|https?:|all rights reserved|\S+@", line, maxsplit=1, flags=re.I)[0]
+        words = re.findall(r"[^\W_]+", re.sub(r"\b(?:19|20)\d\d\b|\bpresent\b|^\W*by\b|^\W*the\b", " ", name.lower()))
+        if len("".join(words)) > 2 and words[:2] != ["free", "software"]:
+            out.append(" ".join(words[:2]))
+    return out
+
+
+def looks_like_library(parents: list[str], versioned: bool, children: Iterable[str]) -> bool:
+    """Is a folder with a library's name really that library, and not the team's own code around it? Lower-case names."""
+    return versioned or bool(LIBRARY_HOLDERS & set(parents)) or any(_LIBRARY_PAPERS.match(c) for c in children)
+
+
+class Rules:
+    """Third-party and generated evidence for one tree, gathered once, then asked per file."""
+
+    def __init__(
+        self,
+        tree: Path,
+        projects: list[tuple[str, str]],
+        *,
+        external_dirs: Iterable[str] = (),
+        license_roots: Iterable[str] = (),
+        dependency_roots: Iterable[str] = (),
+        has_oss_spdx: Callable[[Path], bool] = lambda path: False,
+        ai_header: Callable[[str], bool] = lambda text: False,
+    ) -> None:
+        self.tree = tree
+        self.projects = projects
+        self.external_dirs = [d.strip("/").lower() + "/" for d in external_dirs]
+        self.license_roots = [r.lower() for r in license_roots if self._component_root(r)]
+        self.dependency_roots = [r.lower() for r in dependency_roots if r]
+        self.has_oss_spdx = has_oss_spdx
+        self.ai_header = ai_header
+        self._plugin_cache: dict[str, str] = {}
+        self._library_cache: dict[str, bool] = {}
+        self._engine_dirs = {
+            ((d.lower() + "/") if d else "") + out + "/"
+            for engine, d in projects for out in ENGINE_OUTPUT_DIRS.get(engine, ())
+        }
+        self._has_unreal = any(e == "Unreal" for e, _ in projects)
+
+    def _component_root(self, root: str) -> bool:
+        low = root.lower()
+        prefixes = {""} | {d.lower() + "/" for _, d in self.projects if d}
+        return not any(low == p + top for p in prefixes for top in _PROJECT_LEVEL_DIRS)
+
+    def third_party(self, rel: str) -> str:
+        low = rel.lower()
+        dirs = low.split("/")[:-1]
+        if any(low.startswith(d) for d in self.external_dirs):
+            return "svn external from another repository"
+        for i, d in enumerate(dirs):
+            if d in THIRD_PARTY_DIRS:
+                return "third-party folder"
+            name = _FOLDER_VERSION.sub("", d)
+            if name in KNOWN_PACKAGE_DIRS or d in KNOWN_PACKAGE_DIRS:
+                doubtful = name in OFTEN_WRAPPED or OWN_FOLDERS & set(dirs[:i])
+                if not doubtful or self._library_folder(rel, i, name != d):
+                    return "known package folder"
+            elif name in GENERAL_LIBRARY_DIRS and self._library_folder(rel, i, name != d):
+                return "general library folder"
+        if _BUNDLED.search(low):
+            return "bundled library or package sample"
+        if _LIBRARY_FILE.search(low):
+            return "general library file"
+        if self._in_engine_source(dirs):
+            return "engine source"
+        if self._asset_store(rel):
+            return "Unity Asset Store origin"
+        if why := self._plugin_manifest(rel):
+            return why
+        if any(low.startswith(r) for r in self.dependency_roots):
+            return "package-manager folder"
+        if any(low.startswith(r) for r in self.license_roots):
+            return "open-source licence file"
+        text = self._start_of(rel)
+        if _PROVIDER_COPYRIGHT.search(header_comments(text)):
+            return "asset provider's copyright line"
+        if rel.endswith(".cs") and _PROVIDER_NAMESPACE.search(text):
+            return "asset provider's namespace"
+        return ""
+
+    def namespace(self, rel: str) -> str:
+        """First part of the C# namespace a file declares: ``Studio`` for ``Studio.Game.UI``."""
+        found = _NAMESPACE.search(read_text(self.tree / rel)) if rel.lower().endswith(".cs") else None
+        return found.group(1) if found else ""
+
+    def _start_of(self, rel: str) -> str:
+        head = _head(self.tree / rel, 16_384)
+        return head.decode(utf16_encoding(head) or "utf-8", "replace")
+
+    def open_licence_header(self, rel: str) -> str:
+        """The open-source licence named or quoted in the file's opening lines (possibly wrapped), "" without one."""
+        if self.has_oss_spdx(self.tree / rel):
+            return "spdx"
+        top = header_comments(self._start_of(rel))
+        found = _OPEN_LICENCE_TEXT.search(re.sub(r"[\s*/#;]+", " ", top))
+        return found.lastgroup or "" if found else ""
+
+    def holders(self, rel: str) -> set[str]:
+        return set(copyright_holders(header_comments(self._start_of(rel))))
+
+    def project_owner(self) -> set[str]:
+        """The first copyright holder in each licence file of the top folder; later ones are often of bundled libraries."""
+        out: set[str] = set()
+        for path in self.tree.iterdir():
+            if path.is_file() and _LICENCE_FILE.match(path.name):
+                out.update(copyright_holders(read_text(path, limit=1_000_000))[:1])
+        return out
+
+    def _library_folder(self, rel: str, depth: int, versioned: bool) -> bool:
+        parts = rel.split("/")[: depth + 1]
+        folder = "/".join(parts)
+        if folder not in self._library_cache:
+            try:
+                children = os.listdir(self.tree / folder)
+            except OSError:
+                children = []
+            self._library_cache[folder] = looks_like_library([p.lower() for p in parts[:-1]], versioned, children)
+        return self._library_cache[folder]
+
+    def _in_engine_source(self, dirs: list[str]) -> bool:
+        """An Unreal engine checked in next to the game: Engine/Source, Engine/Plugins, Engine/Shaders."""
+        for i, d in enumerate(dirs[:-1]):
+            if d == "engine" and dirs[i + 1] in {"source", "plugins", "shaders"}:
+                prefix = Path(self.tree, *Path(*dirs[: i + 1]).parts)
+                return self._has_unreal or self._ci_exists(prefix, "build", "build.version")
+        return False
+
+    def _ci_exists(self, folder: Path, *parts: str) -> bool:
+        """``folder/parts`` exists, ignoring case (paths here were lower-cased)."""
+        current = self.tree
+        for part in [*folder.relative_to(self.tree).parts, *parts]:
+            try:
+                match = next((p for p in current.iterdir() if p.name.lower() == part.lower()), None)
+            except OSError:
+                return False
+            if match is None:
+                return False
+            current = match
+        return True
+
+    def _asset_store(self, rel: str) -> bool:
+        """Newer Unity editors record the store product in the asset's .meta file."""
+        meta = self.tree / (rel + ".meta")
+        return b"AssetOrigin:" in _head(meta, 8192)
+
+    def _plugin_manifest(self, rel: str) -> str:
+        """The nearest package.json / .uplugin above the file, when it names an outside publisher."""
+        parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
+        chain = []
+        verdict = ""
+        while parent:
+            if parent in self._plugin_cache:
+                verdict = self._plugin_cache[parent]
+                break
+            chain.append(parent)
+            found = self._manifest_verdict(self.tree / parent)
+            if found is not None:
+                verdict = found
+                break
+            parent = parent.rsplit("/", 1)[0] if "/" in parent else ""
+        for folder in chain:
+            self._plugin_cache[folder] = verdict
+        return verdict
+
+    @staticmethod
+    def _manifest_verdict(folder: Path) -> str | None:
+        """None: no manifest here, look higher. "": a manifest that does not name an outside publisher."""
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            return None
+        for name in sorted(names):
+            low = name.lower()
+            if low != "package.json" and not low.endswith(".uplugin"):
+                continue
+            try:
+                data = json.loads(read_text(folder / name, limit=1_000_000) or "{}")
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(data, dict):
+                continue
+            if low == "package.json":
+                return "outside Unity package" if str(data.get("name") or "").startswith(UNITY_PACKAGE_PREFIXES) else ""
+            if str(data.get("MarketplaceURL") or data.get("FabURL") or "").strip():
+                return "marketplace plugin"
+            return "vendor plugin" if UPLUGIN_VENDORS.search(str(data.get("CreatedBy") or "")) else ""
+        return None
+
+    def generated(self, rel: str) -> str:
+        low = rel.lower()
+        if any(low.startswith(d) for d in self._engine_dirs):
+            return "engine build output"
+        if self._has_unreal and "/intermediate/" in "/" + low:
+            return "engine build output"
+        if GENERATED_NAME.search(low):
+            return "generated file name"
+        path = self.tree / rel
+        head = _head(path)
+        enc = utf16_encoding(head)
+        text = head.decode(enc or "utf-8", "replace")
+        top = "\n".join(text.splitlines()[:15])
+        # "Generated by ChatGPT" is AI evidence about handwritten code, not tool output.
+        if (_GENERATED_HEADER.search(top) or _DO_NOT_EDIT.search(top)) and not self.ai_header(top):
+            return "generated header"
+        if low.endswith(".shader") and _SHADER_EXPORT.search(read_text(path)):
+            return "shader exported by Shader Graph"
+        if self._minified(path):
+            return "minified or embedded data"
+        return ""
+
+    @staticmethod
+    def _minified(path: Path) -> bool:
+        try:
+            size = path.stat().st_size
+            if size < MINIFIED_MIN_BYTES:
+                return False
+            with path.open("rb") as fh:
+                data = fh.read(2_000_000)
+        except OSError:
+            return False
+        return len(data) / (data.count(b"\n") + 1) > MINIFIED_LINE_BYTES
+
+    def review(self, rel: str) -> str:
+        names = AMBIGUOUS_DIRS | KNOWN_PACKAGE_DIRS | GENERAL_LIBRARY_DIRS
+        return next((d for d in rel.lower().split("/")[:-1] if d in names), "")
+
+
+def classify(
+    tree: Path,
+    *,
+    external_dirs: Iterable[str] = (),
+    versioned: set[str] | None = None,
+    license_roots: Iterable[str] = (),
+    dependency_roots: Iterable[str] = (),
+    has_oss_spdx: Callable[[Path], bool] = lambda path: False,
+    ai_header: Callable[[str], bool] = lambda text: False,
+    timeout: int = 600,
+    log: logging.Logger | None = None,
+) -> Tree:
+    """Count and bucket every code file under ``tree``.
+
+    ``versioned`` (repo-relative paths) drops files the repository does not hold: a local working copy often
+    contains build output that was never committed."""
+    engine, version, projects = detect_engine(tree)
+    rows, converted = _count(tree, timeout)
+    external_dirs = list(external_dirs)
+    rules = Rules(
+        tree, projects, external_dirs=external_dirs, license_roots=license_roots,
+        dependency_roots=dependency_roots, has_oss_spdx=has_oss_spdx, ai_header=ai_header,
+    )
+    out = Tree(root=tree, engine=engine, engine_version=version, files=[], utf16_files=converted)
+    prefixes = tuple(d.strip("/") + "/" for d in external_dirs)
+    for rel, language, loc in rows:
+        if versioned is not None and rel not in versioned and not (prefixes and rel.startswith(prefixes)):
+            out.unversioned_skipped += 1
+            continue
+        if language.lower() in DATA_LANGUAGES or (rel.lower().endswith(".ts") and _head(tree / rel, 200).lstrip().startswith(b"<")):
+            # Qt keeps translations in XML files that are also called .ts
+            out.data_loc += loc
+            continue
+        item = CodeFile(rel, language, loc)
+        if why := rules.third_party(rel):
+            item.bucket, item.rule = THIRD_PARTY, why
+        elif why := rules.generated(rel):
+            item.bucket, item.rule = GENERATED, why
+        else:
+            item.review = rules.review(rel)
+        out.files.append(item)
+    _keep_own_licensed_folders(out, rules)
+    _keep_own_namespace(out, rules)
+    _apply_licence_headers(out, rules)
+    if log is not None:
+        log.info(
+            "loc: engine=%s total=%s handwritten=%s generated=%s third_party=%s data=%s (utf16 converted=%s)",
+            engine, *(f"{n:,}" for n in (out.loc(), out.loc(HANDWRITTEN), out.loc(GENERATED), out.loc(THIRD_PARTY),
+                                        out.data_loc)), converted,
+        )
+    return out
+
+
+def _keep_own_licensed_folders(tree: Tree, rules: Rules) -> None:
+    """Give back a folder with a licence file that holds most of the project's code: that is the game, not a library.
+
+    Folders with a version in their path, or below a folder that holds libraries, stay third party at any size."""
+    folders: dict[str, list[CodeFile]] = {}
+    for f in tree.files:
+        if f.rule != "open-source licence file":
+            continue
+        root = min((r for r in rules.license_roots if f.path.lower().startswith(r)), key=len)
+        if not re.search(r"\d\.\d", root) and not LIBRARY_HOLDERS & set(root.split("/")):
+            folders.setdefault(root, []).append(f)
+    pool = tree.loc(HANDWRITTEN) + sum(f.loc for files in folders.values() for f in files)
+    for files in folders.values():
+        if sum(f.loc for f in files) > MAIN_FOLDER_SHARE * pool:
+            for f in files:
+                f.review = f.rule
+                why = rules.generated(f.path)
+                f.bucket, f.rule = (GENERATED, why) if why else (HANDWRITTEN, "main code folder with its own licence")
+
+
+def _keep_own_namespace(tree: Tree, rules: Rules) -> None:
+    """Give back files that only a folder or file name made third party, when they declare the team's own namespace.
+
+    Teams keep wrappers and extensions of a library in a folder with its name."""
+    named = [f for f in tree.files if f.rule in NAME_RULES and f.path.lower().endswith(".cs")]
+    if not named:
+        return
+    lines: Counter[str] = Counter()
+    own = [f for f in tree.files if f.bucket == HANDWRITTEN and f.path.lower().endswith(".cs")]
+    for f in own:
+        lines[rules.namespace(f.path)] += f.loc
+    team = {n for n, loc in lines.items() if n and loc >= OWN_NAMESPACE_SHARE * sum(f.loc for f in own)}
+    for f in named:
+        if rules.namespace(f.path) in team:
+            f.review = f.rule
+            why = rules.generated(f.path)
+            f.bucket, f.rule = (GENERATED, why) if why else (HANDWRITTEN, "own namespace in a library folder")
+
+
+def _team_holders(tree: Tree, rules: Rules) -> set[str]:
+    """The owner named in the project's licence, and copyright holders named across the team's own files. Files with an open-source licence have no say in it."""
+    own = [f for f in tree.files if f.bucket == HANDWRITTEN]
+    lines: Counter[str] = Counter()
+    for f in own:
+        names = rules.holders(f.path)
+        if names and not rules.open_licence_header(f.path):
+            for name in names:
+                lines[name] += f.loc
+    limit = TEAM_HOLDER_SHARE * sum(f.loc for f in own)
+    return rules.project_owner() | {name for name, loc in lines.items() if loc >= limit}
+
+
+def _apply_licence_headers(tree: Tree, rules: Rules) -> None:
+    """Files that open with an open-source licence are third party, unless that is how the project marks its own files.
+
+    Each licence is judged alone, so a library is still found in a project that marks its own files with another one."""
+    team = _team_holders(tree, rules)
+    for f in tree.files:
+        if f.rule in LICENCE_RULES and team & rules.holders(f.path):
+            f.review = f.rule
+            why = rules.generated(f.path)
+            f.bucket, f.rule = (GENERATED, why) if why else (HANDWRITTEN, "the team's copyright line")
+    own = [f for f in tree.files if f.bucket == HANDWRITTEN]
+    limit = OWN_LICENCE_SHARE * sum(f.loc for f in own)
+    by_licence: dict[str, list[CodeFile]] = {}
+    for f in own:
+        if (licence := rules.open_licence_header(f.path)) and not team & rules.holders(f.path):
+            by_licence.setdefault(licence, []).append(f)
+    for licence, files in by_licence.items():
+        if sum(f.loc for f in files) <= limit:
+            for f in files:
+                why = "open-source SPDX header" if licence == "spdx" else "open-source licence text in the file"
+                f.bucket, f.rule, f.review = THIRD_PARTY, why, ""
+
+
+def report(tree: Tree) -> dict[str, Any]:
+    """The JSON detail behind the summary columns: which rule decided how many files and lines."""
+    rules: dict[str, dict[str, dict[str, int]]] = {b: {} for b in BUCKETS}
+    for f in tree.files:
+        entry = rules[f.bucket].setdefault(f.rule, {"files": 0, "loc": 0})
+        entry["files"] += 1
+        entry["loc"] += f.loc
+    review: Counter[str] = Counter()
+    for f in tree.files:
+        if f.review:
+            review[f.review] += f.loc
+    return {
+        "rules_version": RULES_VERSION,
+        "engine": tree.engine,
+        "engine_version": tree.engine_version,
+        "total_loc": tree.loc(),
+        "handwritten_loc": tree.loc(HANDWRITTEN),
+        "generated_loc": tree.loc(GENERATED),
+        "third_party_loc": tree.loc(THIRD_PARTY),
+        "data_loc": tree.data_loc,
+        "review_loc": sum(review.values()),
+        "review_folders": dict(sorted(review.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "by_rule": {b: dict(sorted(r.items(), key=lambda kv: (-kv[1]["loc"], kv[0]))) for b, r in rules.items()},
+        "code_files": len(tree.files),
+        "utf16_files_converted": tree.utf16_files,
+        "unversioned_files_skipped": tree.unversioned_skipped,
+        "warnings": tree.warnings,
+    }
+
+
+# ── people and time ─────────────────────────────────────────────────────────
+
+BUILD_ACCOUNT = re.compile(
+    r"\b(?:jenkins|teamcity|bamboo|buildbot|autobuild|gitlab-runner|horde)\b|unity[-_ ]?cloud[-_ ]?build"
+    r"|(?:^|[\\/._-])(?:build|builder|buildserver|buildmachine|buildagent|buildmaster|ci|svc|automation|robomerge)(?:$|[@._-])",
+    re.I,
+)
+UNKNOWN_AUTHOR = "(unknown)"
+
+
+def person_key(name: str) -> str:
+    """One key per account: case and a Windows ``DOMAIN\\`` prefix do not make a different person."""
+    return name.strip().rsplit("\\", 1)[-1].casefold()
+
+
+def history_summary(
+    commits: Iterable[dict[str, Any]], is_bot: Callable[[str, str], bool]
+) -> dict[str, Any]:
+    """Commit count, contributors and development period from ``{"user", "date"}`` rows (ISO dates)."""
+    from datetime import datetime
+
+    total = 0
+    people: dict[str, dict[str, Any]] = {}
+    first = last = None
+    unknown = 0
+    for c in commits:
+        total += 1
+        name = (c.get("user") or "").strip()
+        if not name:
+            unknown += 1
+        else:
+            key = person_key(name)
+            entry = people.setdefault(key, {"name": name, "commits": 0,
+                                            "automated": bool(is_bot(name, "")) or bool(BUILD_ACCOUNT.search(name))})
+            entry["commits"] += 1
+        ts = datetime.fromisoformat(c["date"]) if c.get("date") else None
+        if ts is None:
+            continue
+        first = ts if first is None or ts < first else first
+        last = ts if last is None or ts > last else last
+    humans = [p for p in people.values() if not p["automated"]]
+    machines = [p for p in people.values() if p["automated"]]
+    return {
+        "total_commits": total,
+        "contributor_count": len(humans),
+        "automated_accounts": len(machines),
+        "commits_without_author": unknown,
+        "first_commit": first.isoformat() if first else "",
+        "last_commit": last.isoformat() if last else "",
+        "span_days": (last - first).days if first and last else "",
+        "development_period": f"{first:%Y-%m-%d} to {last:%Y-%m-%d}" if first and last else "",
+        "contributors": sorted(humans, key=lambda p: (-p["commits"], p["name"].casefold())),
+        "automated": sorted(machines, key=lambda p: (-p["commits"], p["name"].casefold())),
+    }
