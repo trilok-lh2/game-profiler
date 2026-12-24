@@ -1,6 +1,6 @@
 # Game Profiler
 
-Profiles game projects kept in **Subversion** or **Plastic SCM** (Unity Version Control). It uses fixed rules only, never an LLM, and its output holds numbers and metadata, never source code.
+Profiles game projects kept in **Subversion**, **Plastic SCM** (Unity Version Control) or **Perforce** (Helix Core). It uses fixed rules only, never an LLM, and its output holds numbers and metadata, never source code.
 
 ## What it reports
 
@@ -57,7 +57,7 @@ The evidence behind each number is in `projects/<name>/`: `game_loc.json` (which
 
 ## Start it
 
-With Docker, which includes everything (the Plastic client only on Intel/AMD computers):
+With Docker, which includes everything (the Plastic client only on Intel/AMD computers; `p4` on Intel/AMD and ARM):
 
 ```bash
 docker compose up -d --build
@@ -67,13 +67,14 @@ Then open <http://localhost:8767>.
 
 **Newest commits to read in detail** on the page (default 1000) sets how many commits get lines added and removed; every other number always covers the whole history. On the command line it is `EXTRACT_COMMIT_DETAIL_LIMIT`.
 
-Without Docker, run `./run.sh` (Windows: `run.bat`) and open <http://127.0.0.1:8766>. The first start sets up Python packages and `scc`. You need `svn` for Subversion and `cm` for Plastic.
+Without Docker, run `./run.sh` (Windows: `run.bat`) and open <http://127.0.0.1:8766>. The first start sets up Python packages and `scc`. You need `svn` for Subversion, `cm` for Plastic and `p4` for Perforce.
 
 From the command line:
 
 ```bash
 SVN_PASSWORD=... python game_profiler.py --svn-url https://host/svn/game/trunk --svn-user alice
 PLASTIC_PASSWORD=... python game_profiler.py --plastic-server host:8087 --plastic-user alice --plastic-repo game
+P4_PASSWORD=... python game_profiler.py --p4-port ssl:perforce.example.com:1666 --p4-user alice --p4-path //depot/Game/Main
 ```
 
 `--svn-url` and `--plastic-repo` can be repeated. `--resume <run folder>` continues an interrupted run. Projects that failed on a timeout, network or disk error are retried once at the end.
@@ -85,6 +86,76 @@ PLASTIC_PASSWORD=... python game_profiler.py --plastic-server host:8087 --plasti
 - **Which branch.** Lines are counted on the Subversion URL given (`trunk` for a project root) or Plastic's main branch.
 - **Passwords** come from the environment or the UI and are never written to disk, logs or the output. Subversion gets it on stdin; `cm configure` briefly shows it on a local command line.
 - **Line-by-line judging** covers the largest files up to 80% of the recent handwritten lines, plus every file with a direct trace.
+
+## Perforce
+
+In the UI choose **Perforce (server)**, enter the server (`P4PORT`), user and password, then **List depots and
+streams** to browse depots, streams and folders and **Add** the ones to measure (or type them). **Show history
+paths** shows, for each one, where its commits will be counted from; change it there if it is wrong. The run cannot
+start until the history paths of exactly these paths were shown.
+
+- **One changelist.** The newest submitted changelist when the run starts (or **Changelist** / `--p4-changelist`) is
+  pinned: files, history and line authorship all stop there, so a commit made during the run is not counted.
+- **Lines from one branch, commits from the project.** Lines are counted on the path given, one branch or stream.
+  Commits count on its history path:
+  - a classic depot: the folder above the first branch folder (`Main`, `Dev`, `Release_1.2`, `trunk`…, matched as a
+    whole name, so `DevTools` is not one): `//depot/Game` for `//depot/Game/Main`. It is never widened to a whole
+    depot: when that folder is the depot root, only the given path is read and a warning says so;
+  - a stream: that stream and every stream linked to it by parent and child, not the whole stream depot. Stream
+    imports are measured as the studio's own code (the folder rules still apply) and listed with their LoC in a
+    warning; their commits count only inside the history path.
+  - `--p4-history-path [PATH=]HISTORY` (or **Change it to** in the UI) replaces either rule.
+- **Where the files come from.** By default a temporary client `<prefix>lh2-profiler-<random>` downloads the code
+  and every file a rule reads (`.uproject`, `.uplugin`, `.meta`, `package.json`, licences, lock, ignore and AI tool
+  files) at their exact revisions; binary assets and text assets `scc` does not count (`.unity`, `.prefab`, `.asset`…)
+  stay empty placeholders, with the same numbers as a full download. `--p4-full-download` downloads everything.
+  The client is deleted with a plain `p4 client -d` at the end, also when the run stops early.
+- **A workspace you already have.** `--p4-local-root` (Docker: `./p4-workspaces`, mounted read-only) or
+  `--p4-local-dir PATH=DIR` measures a synced workspace in place. With `--p4-workspace NAME` every file's revision in
+  the workspace is compared with the pinned changelist (a workspace exactly at an older changelist is measured at
+  that one, with a warning). Without it only names and sizes are compared, allowing for Windows line endings, and a
+  warning says the folder is not fully verified. No `p4` command ever runs with the workspace: it is never changed.
+- **Read only.** Only reading commands run; every command is checked against an allowlist before it starts. Nothing
+  is submitted, edited or deleted on the server except the temporary client.
+- **Load.** At most `P4_PARALLEL` (default 2) commands run against the server at the same time. Line counts use
+  `p4 describe -ds` (counts only); added and deleted text files under `P4_PRINT_MAX_BYTES` (2 MB) are printed and
+  counted in memory, at most `P4_PRINT_LIMIT` (50,000) of them. A changelist lists at most `P4_DESCRIBE_MAX_FILES`
+  (20,000) files.
+- **Slow history.** File lists and line counts of the history share one time limit, `P4_DETAIL_TIMEOUT` (seconds;
+  default the history limit `EXTRACT_HISTORY_TIMEOUT`). A batch the server refuses ("Request too large",
+  `maxresults`) is retried in smaller pieces. What still does not fit is left out with a warning that says what is
+  missing; LoC, commit count, contributors and the development period stay complete. When only part of a branch is
+  measured, unread changelists cannot be checked for files in that part, so they are counted and the warning says the
+  commit count may be too high.
+- **Case-insensitive servers** (Windows, or `p4d -C1`): paths are compared without capitals, and each folder is spelled
+  one way in the measured tree, because the server keeps the capitals each file was added with.
+- **Passwords** are given to `p4` in its environment only (`P4_PASSWORD` on the command line), turned into a ticket
+  with `p4 login -p`, and never written to disk, logs, the UI's saved settings or the output. An `ssl:` server needs
+  the fingerprint your admin confirmed (`--p4-fingerprint`); it is never trusted automatically.
+
+What has been tested, and what has not:
+
+- Tested only on throw-away Perforce r25.2 servers that the tests create, on Linux: classic and stream depots, a
+  stream import, two branches with merges both ways, a bot account, a commit after the pin, a vendor folder, an
+  Unreal and a Unity game with known answers, a case-insensitive (`-C1`) server, a read-only user at security level 1,
+  and slow or refusing servers simulated in the tests. The UI was tested against such a server, and the Docker image
+  built and run once against one.
+- **Never tested on a real client server.** Not tried: SSL servers and fingerprints, LDAP, SSO or other logins, unicode
+  servers, edge and replica servers, a server on Windows, real limits (`MaxResults`, `MaxScanRows`, `MaxLockTime`),
+  triggers on client creation, protections that hide part of a path, very large depots (how long a run takes and how
+  much load it puts on the server are unknown), and the launchers outside Docker.
+
+Known limits:
+
+- Lines of a stream import whose change is outside the history get no date in the AI evidence (the file's last
+  change does have one).
+- If listing the history's changelists (`p4 changes`) runs out of time, the project fails: there is no commit count
+  without it.
+- Folder names that differ only in non-English letters (`É` / `é`) are not seen as one folder on a case-insensitive
+  server; their files are reported in a warning.
+- A changelist with more than `P4_DESCRIBE_MAX_FILES` files is counted, but only that many of its files are listed.
+- A download needs a user that may create a client workspace; when protections or triggers forbid it, use a synced
+  workspace instead.
 
 ## Limits
 
@@ -100,8 +171,9 @@ PLASTIC_PASSWORD=... python game_profiler.py --plastic-server host:8087 --plasti
 | `game_profiler.py` | Command line, runs, resume, output |
 | `game_ui.py` | Browser UI |
 | `game_sources.py` | Reads one project at a pinned revision |
-| `svn_metrics.py`, `plastic_metrics.py` | The `svn` and `cm` commands |
+| `svn_metrics.py`, `plastic_metrics.py`, `p4_metrics.py` | The `svn`, `cm` and `p4` commands |
+| `p4_ui.py` | The Perforce part of the browser UI |
 | `game_metrics.py` | Line counts and their buckets, contributors and period |
 | `ai_evidence.py` | Rules that look for AI-written code |
 | `summary_xlsx.py` | Excel copy of the summary |
-| `test_*.py` | Tests: `python -m unittest` |
+| `test_*.py` | Tests: `python -m unittest`. The Perforce tests need `p4` and `p4d`; `test.Dockerfile` has everything: `docker build -f test.Dockerfile -t game-profiler-test .` then `docker run --rm -v "$PWD:/src:ro" game-profiler-test` |

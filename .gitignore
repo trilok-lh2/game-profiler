@@ -12,3 +12,5 @@ svn-workingcopies/*
 !svn-workingcopies/.gitkeep
 plastic-workspaces/*
 !plastic-workspaces/.gitkeep
+p4-workspaces/*
+!p4-workspaces/.gitkeep

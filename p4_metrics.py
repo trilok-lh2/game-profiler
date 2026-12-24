@@ -675,40 +675,62 @@ def _describe_files(rec: dict[str, str]) -> list[dict[str, Any]]:
     return files
 
 
+# Errors that hold for every command of the run, not for one batch: splitting the batch would only repeat them.
+_WHOLE_RUN = re.compile(r"password|P4PASSWD|ticket|session has expired|login|connect to server failed|"
+                        r"TCP (?:connect|receive|send)|SSL|trust", re.I)
+
+
 def describe_files(
     conn: P4Conn, changes: list[int], timeout: float = 1800, log: logging.Logger | None = None,
-) -> tuple[dict[int, list[dict[str, Any]]], list[int]]:
-    """``({change: [{depot, action, type, rev, size}]}, changelists not described)``, ``DESCRIBE_MAX_FILES`` files
-    each. Changelists whose ``p4 describe`` does not finish within ``timeout`` (for all of them together) are
-    returned in the second list instead of failing the project."""
+) -> tuple[dict[int, list[dict[str, Any]]], dict[str, list[int]]]:
+    """``({change: [{depot, action, type, rev, size}]}, gaps)``, ``DESCRIBE_MAX_FILES`` files each.
+
+    Nothing here fails the project. ``gaps`` lists the changelists without a file list: ``timed_out`` (not
+    described within ``timeout``, for all of them together), ``failed`` (the server refused even that changelist
+    alone, e.g. "Request too large" / maxresults: a refused batch is retried in halves first) and ``no_record``
+    (asked for, but the server returned nothing for it). Login and connection errors are raised: they hold for
+    every changelist."""
     deadline = time.monotonic() + timeout
     batches = [changes[i:i + DESCRIBE_BATCH] for i in range(0, len(changes), DESCRIBE_BATCH)]
+    Gaps = dict[str, list[int]]
 
-    def one(batch: list[int]) -> dict[int, list[dict[str, Any]]] | None:
+    def describe(batch: list[int]) -> tuple[dict[int, list[dict[str, Any]]], Gaps]:
         left = deadline - time.monotonic()
         if left <= 0:
-            return None
+            return {}, {"timed_out": batch}
         try:
             rows = run_marshal(conn, "describe", "-s", "-m", str(DESCRIBE_MAX_FILES), *map(str, batch),
                                timeout=min(600.0, left))
         except subprocess.TimeoutExpired:
-            return None
-        return {int(r["change"]): _describe_files(r) for r in rows if r.get("change")}
+            return {}, {"timed_out": batch}
+        except P4Error as exc:
+            if _WHOLE_RUN.search(str(exc)):
+                raise
+            if len(batch) == 1:
+                if log is not None:
+                    log.warning("p4: change %s could not be described: %s", batch[0], str(exc)[:200])
+                return {}, {"failed": batch}
+            half = len(batch) // 2
+            (a, ga), (b, gb) = describe(batch[:half]), describe(batch[half:])
+            return {**a, **b}, {k: ga.get(k, []) + gb.get(k, []) for k in {*ga, *gb}}
+        got = {int(r["change"]): _describe_files(r) for r in rows if r.get("change")}
+        return got, {"no_record": [c for c in batch if c not in got]}
 
     out: dict[int, list[dict[str, Any]]] = {}
-    missing: list[int] = []
+    gaps: Gaps = {"timed_out": [], "failed": [], "no_record": []}
     with ThreadPoolExecutor(P4_PARALLEL) as pool:
-        for n, (batch, part) in enumerate(zip(batches, pool.map(one, batches))):
-            if part is None:
-                missing.extend(batch)
-                continue
+        for n, (part, part_gaps) in enumerate(pool.map(describe, batches)):
             out.update(part)
+            for key, ids in part_gaps.items():
+                gaps[key].extend(ids)
             if log is not None and n and n % 50 == 0:
                 log.info("p4: listed the files of %s of %s changelists", f"{n * DESCRIBE_BATCH:,}", f"{len(changes):,}")
-    if missing and log is not None:
-        log.warning("p4: the file lists of %s of %s changelists were not read within %ss", f"{len(missing):,}",
-                    f"{len(changes):,}", f"{timeout:g}")
-    return out, missing
+    for key in gaps:
+        gaps[key].sort(reverse=True)
+    if log is not None and any(gaps.values()):
+        log.warning("p4: %s of %s changelists have no file list: %s", f"{sum(map(len, gaps.values())):,}",
+                    f"{len(changes):,}", ", ".join(f"{k}={len(v)}" for k, v in gaps.items() if v))
+    return out, gaps
 
 
 _HEADER = re.compile(r"^Change (\d+) by ")

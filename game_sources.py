@@ -384,8 +384,8 @@ def read_p4(
     # File lists and line counts share one time limit; what does not fit is left out with a warning.
     detail_timeout = p4_metrics.DETAIL_TIMEOUT or timeout
     started = time.monotonic()
-    files_of, undescribed = p4_metrics.describe_files(conn, [c["change"] for c in changes], timeout=detail_timeout,
-                                                      log=log)
+    files_of, gaps = p4_metrics.describe_files(conn, [c["change"] for c in changes], timeout=detail_timeout, log=log)
+    undescribed = [c for ids in gaps.values() for c in ids]
     limit = f"P4_DETAIL_TIMEOUT, {detail_timeout:g}s"
     complete = "LoC, the commit count, contributors and the development period are complete"
 
@@ -395,10 +395,13 @@ def read_p4(
 
     unknown = set(undescribed)
     if undescribed:
+        why = ", ".join(f"{len(gaps[k]):,} {text}" for k, text in (
+            ("timed_out", "ran out of time"), ("failed", "failed on the server"),
+            ("no_record", "had no record from the server")) if gaps[k])
         warnings.append(
-            f"the file lists of {len(undescribed):,} of {len(changes):,} changelists could not be read within the time "
-            f"limit ({limit}): their files, line counts and merges are missing, so the AI evidence from commits is "
-            "incomplete" + ("" if scope.inner else f"; {complete}"))
+            f"the file lists of {len(undescribed):,} of {len(changes):,} changelists could not be read ({why}; {limit}): "
+            "their files, line counts and merges are missing, so the AI evidence from commits is incomplete"
+            + ("" if scope.inner else f"; {complete}"))
     if scope.inner:
         # Only part of a branch is measured: other parts' commits are not this project's. A changelist without a
         # file list cannot be checked, so it is kept.

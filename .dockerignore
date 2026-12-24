@@ -5,6 +5,7 @@
 outputs
 svn-workingcopies
 plastic-workspaces
+p4-workspaces
 .env
 __pycache__
 *.pyc

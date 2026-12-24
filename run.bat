@@ -2,7 +2,7 @@
 rem Windows launcher for the game-profiler web UI (http://127.0.0.1:8766).
 rem Double-click this file. First run creates .venv, installs requirements and downloads scc.
 rem Python 3.10+ is used if found, else a pinned standalone Python is downloaded into .tools\python.
-rem Needs svn on PATH for Subversion, cm for Plastic SCM.
+rem Needs svn on PATH for Subversion, cm for Plastic SCM, p4 for Perforce.
 setlocal
 cd /d "%~dp0"
 
@@ -25,6 +25,7 @@ if errorlevel 1 call :getscc || exit /b 1
 where scc >nul 2>nul
 if errorlevel 1 set "PATH=%~dp0.tools;%PATH%"
 
+where svn >nul 2>nul || where cm >nul 2>nul || where p4 >nul 2>nul || echo note: none of svn, cm (Plastic) or p4 (Perforce) is on PATH; install the one your project uses.
 echo starting UI on http://127.0.0.1:8766  (close this window to stop)
 set PYTHONUNBUFFERED=1
 ".venv\Scripts\python.exe" game_profiler.py --ui %*

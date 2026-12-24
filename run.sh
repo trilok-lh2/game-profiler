@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Launch the game-profiler web UI (http://127.0.0.1:8766) on macOS / Linux.
 # First run creates .venv, installs requirements and downloads scc (if not on PATH).
-# Python 3.10+ is used if found, else a pinned standalone Python is downloaded into .tools/python (no admin). Needs svn on PATH for Subversion, cm for Plastic SCM.
+# Python 3.10+ is used if found, else a pinned standalone Python is downloaded into .tools/python (no admin). Needs svn on PATH for Subversion, cm for Plastic SCM, p4 for Perforce.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -62,7 +62,8 @@ if ! command -v scc >/dev/null; then
   export PATH="$PWD/.tools:$PATH"
 fi
 
-command -v svn >/dev/null || command -v cm >/dev/null || echo "note: neither svn nor cm (Plastic) is on PATH; install the one your project uses."
+command -v svn >/dev/null || command -v cm >/dev/null || command -v p4 >/dev/null \
+  || echo "note: none of svn, cm (Plastic) or p4 (Perforce) is on PATH; install the one your project uses."
 
 echo "starting UI on http://127.0.0.1:8766  (Ctrl+C to stop)"
 PYTHONUNBUFFERED=1 exec .venv/bin/python game_profiler.py --ui "$@"

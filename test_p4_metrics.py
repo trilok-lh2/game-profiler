@@ -855,7 +855,7 @@ class ClassicDepotTests(unittest.TestCase):
             self.assertEqual([c["change"] for c in source.commits], [9, 8, 7, 6, 5, 4, 1])
             limit = "P4_DETAIL_TIMEOUT, 600s"
             self.assertEqual(source.warnings, [
-                f"the file lists of 1 of 8 changelists could not be read within the time limit ({limit}): their files, "
+                f"the file lists of 1 of 8 changelists could not be read (1 ran out of time; {limit}): their files, "
                 "line counts and merges are missing, so the AI evidence from commits is incomplete",
                 "only part of the branch is measured (Assets/Scripts), and 1 changelists could not be checked for files "
                 "in it, so all of them are counted: the commit count may be too high, and the contributors and "
@@ -874,6 +874,45 @@ class ClassicDepotTests(unittest.TestCase):
             self.assertEqual((meta["changelists_without_file_list"], meta["changelists_line_counts_timed_out"]), (1, 1))
         finally:
             shutil.rmtree(source.tree, ignore_errors=True)
+
+    def test_refused_batches_are_split_and_a_refused_changelist_is_left_out(self) -> None:
+        """The server refuses any describe of more than 2 changelists (as maxresults does), and change 5 always."""
+        real, asked = p4.run_marshal, []
+
+        def refusing(conn, *args, **kw):
+            if args[:2] == ("describe", "-s") and args[3] != "1":
+                ids = args[4:]
+                asked.append(ids)
+                if len(ids) > 2 or "5" in ids:
+                    raise p4.P4Error("Request too large (over 2); see 'p4 help maxresults'.")
+            return real(conn, *args, **kw)
+
+        p4.run_marshal = refusing
+        try:
+            files_of, gaps = p4.describe_files(self.conn, [9, 8, 7, 6, 5, 4, 3, 1, 999])
+            self.assertEqual(gaps, {"timed_out": [], "failed": [5], "no_record": [999]})
+            self.assertEqual(sorted(files_of), [1, 3, 4, 6, 7, 8, 9])
+            self.assertEqual([f["depot"] for f in files_of[6]], ["//depot/Game/Dev/Assets/Scripts/Enemy.cs"])
+            self.assertIn(("5",), asked)  # split down to one changelist before giving up on it
+            source, out = self.read("refused")
+        finally:
+            p4.run_marshal = real
+        try:
+            self.assertEqual([c["change"] for c in source.commits], [9, 8, 7, 6, 5, 4, 3, 1])  # 5 still counts
+            self.assertEqual(source.warnings, [
+                "the file lists of 1 of 8 changelists could not be read (1 failed on the server; P4_DETAIL_TIMEOUT, "
+                "600s): their files, line counts and merges are missing, so the AI evidence from commits is incomplete; "
+                "LoC, the commit count, contributors and the development period are complete"])
+            self.assertEqual(source.merges, 2)  # change 5, the branch to Dev, can no longer be seen as a merge
+        finally:
+            shutil.rmtree(source.tree, ignore_errors=True)
+        # A login error holds for every changelist: it is raised, not split and repeated.
+        p4.run_marshal = lambda conn, *a, **kw: (_ for _ in ()).throw(p4.P4Error("Your session has expired, please login again."))
+        try:
+            with self.assertRaisesRegex(p4.P4Error, "session has expired"):
+                p4.describe_files(self.conn, [9, 8, 7])
+        finally:
+            p4.run_marshal = real
 
     def test_server_refuses_the_reader_too(self) -> None:
         with self.assertRaises(p4.P4Error):
@@ -1136,7 +1175,7 @@ class EndToEndTests(unittest.TestCase):
         row = rows[0]
         self.assertEqual({k: row[k] for k in EXPECTED_ROW}, EXPECTED_ROW)
         self.assertEqual(row["warnings"],
-                         "the file lists of 8 of 8 changelists could not be read within the time limit (P4_DETAIL_TIMEOUT, "
+                         "the file lists of 8 of 8 changelists could not be read (8 ran out of time; P4_DETAIL_TIMEOUT, "
                          "1e-06s): their files, line counts and merges are missing, so the AI evidence from commits is "
                          "incomplete; LoC, the commit count, contributors and the development period are complete")
 

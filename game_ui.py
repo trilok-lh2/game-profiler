@@ -39,6 +39,7 @@ UI_LOG_LOCK = threading.Lock()
 # half-written (U2).
 ZIP_LOCK = threading.Lock()
 
+import p4_ui  # noqa: E402
 import plastic_metrics  # noqa: E402
 import summary_xlsx  # noqa: E402
 import svn_metrics  # noqa: E402
@@ -112,7 +113,7 @@ def redact_command_for_logs(command: list[str]) -> list[str]:
 def safe_form_settings_for_logs(settings: dict[str, Any] | None) -> dict[str, Any]:
     if not settings:
         return {}
-    blocked = {"password", "svn_password", "plastic_password"}
+    blocked = {"password", "svn_password", "plastic_password", p4_ui.PASSWORD_FIELD}
     return {
         key: value
         for key, value in settings.items()
@@ -251,6 +252,7 @@ def extract_form_settings(fields: dict[str, list[str]]) -> dict[str, Any]:
         "resume_run_dir": text("resume_run_dir"),
         "selected_repos": "\n".join(extract_selected_repos(fields)),
         "manual_repos": "\n".join(parse_repo_selectors(text("manual_repos"))),
+        **p4_ui.form_settings(fields),
     }
 
 
@@ -814,7 +816,7 @@ __DOCKER_NOTICE__
 <div class="card"><strong>Where is the game project?</strong>
 <div class="choices">
   <label class="choice"><input type="radio" name="mode" value="plastic"> <strong>Plastic SCM (server)</strong><span class="small">Repositories on a Plastic SCM / Unity Version Control server. Read-only; needs <code>cm</code> on the machine running this UI (the Docker image has it on Intel/AMD computers).</span></label>
-  <label class="choice"><input type="radio" name="mode" value="svn" checked> <strong>Subversion (URL)</strong><span class="small">Repository URLs (http, https, svn, svn+ssh, file). Read-only; needs <code>svn</code> on the machine running this UI.</span></label>
+  <label class="choice"><input type="radio" name="mode" value="svn" checked> <strong>Subversion (URL)</strong><span class="small">Repository URLs (http, https, svn, svn+ssh, file). Read-only; needs <code>svn</code> on the machine running this UI.</span></label>__P4_CHOICE__
 </div></div>
 <div class="card">
   <div id="svn-fields">
@@ -836,7 +838,7 @@ __DOCKER_NOTICE__
     <p id="plastic-local-note" class="notice hidden"><strong>Local workspaces:</strong> put the updated workspaces in the workspaces folder (default <code>./plastic-workspaces</code>, or <code>DEFAULT_PLASTIC_WORKSPACES_DIR</code>), one folder per repository named after it. Nothing is downloaded or deleted; a repository with no folder fails. The folder is not compared with the server, so update it to the latest changeset first.</p>
     <div class="inline-actions"><button type="button" id="load-plastic-repos" class="secondary">Load repositories</button></div>
     <p class="notice"><strong>Plastic SCM:</strong> each repository becomes one row. Code is measured on the main branch, history on every branch. The password is never written to disk, logs or the archive, but <code>cm configure</code> briefly shows it on a local command line.</p>
-  </div>
+  </div>__P4_FIELDS__
   <div id="manual-repos-wrap">
     <label class="field" id="manual-repos-label">Manual repository list</label>
     <textarea name="manual_repos" id="manual-repos" ></textarea>
@@ -878,9 +880,10 @@ __DOCKER_NOTICE__
 </div>
 <p id="artifact-paths" class="paths hidden"></p>
 <div class="csv-scroll"><div id="csv-preview" class="notice">Loading summary…</div></div></div>
+__P4_SCRIPT__
 <script>
 const FORM_STORAGE_KEY='game-ui-form-v1';
-const forms = {plastic:document.querySelector('#plastic-fields'), svn:document.querySelector('#svn-fields')};
+const forms = {plastic:document.querySelector('#plastic-fields'), svn:document.querySelector('#svn-fields'), p4:document.querySelector('#p4-fields')};
 let savedRepoChecks=new Set();
 function updateRepoPickerCopy(){
   const svn=document.querySelector('input[name=mode]:checked').value==='svn';
@@ -893,7 +896,7 @@ function updateRepoPickerCopy(){
 }
 function choosePlasticSource(){ const el=document.querySelector('#plastic-tree-source'); const note=document.querySelector('#plastic-local-note'); if (el && note) note.classList.toggle('hidden', el.value!=='local'); }
 function chooseSvnSource(){ const el=document.querySelector('#svn-tree-source'); const note=document.querySelector('#svn-local-note'); if (el && note) note.classList.toggle('hidden', el.value!=='local'); }
-function choose(){ choosePlasticSource(); chooseSvnSource(); const mode=document.querySelector('input[name=mode]:checked').value; Object.entries(forms).forEach(([k,e])=>e.classList.toggle('hidden', k!==mode)); updateRepoPickerCopy(); }
+function choose(){ choosePlasticSource(); chooseSvnSource(); const mode=document.querySelector('input[name=mode]:checked').value; Object.entries(forms).forEach(([k,e])=>e.classList.toggle('hidden', k!==mode)); document.querySelector('#manual-repos-wrap').classList.toggle('hidden', mode==='p4'); updateRepoPickerCopy(); }
 function changeMode(){ savedRepoChecks=new Set(); document.querySelector('#repo-picker').innerHTML=''; document.querySelector('#repo-picker-wrap').classList.add('hidden'); choose(); }
 function getSelectedRepos(){ return [...document.querySelectorAll('input[name="selected_repos"]:checked')].map(el=>el.value); }
 function getManualRepos(){
@@ -1023,6 +1026,7 @@ function validateForm(){
     if (!data.plastic_server.trim()) errors.push(['plastic-server','Enter the Plastic server (host:port or org@cloud).']);
     if (!getSelectedRepos().length && !getManualRepos().length) errors.push(['manual-repos','Load repositories and select some, or type repository names.']);
   }
+  if (data.mode==='p4' && !isResume && window.p4Validate) p4Validate(errors);
   if (!errors.length) return true;
   showFormError(errors[0][1]);
   errors.forEach(([name])=>markInvalid(name));
@@ -1045,6 +1049,7 @@ function readFormSettings(){
     resume_run_dir:data.get('resume_run_dir')||'',
     selected_repos:getSelectedRepos().join('\\n'),
     manual_repos:getManualRepos().join('\\n'),
+    ...(window.p4ReadSettings ? p4ReadSettings(data) : {}),
   };
 }
 function restoreFormSettings(settings){
@@ -1062,6 +1067,7 @@ function restoreFormSettings(settings){
   setValue('commit_limit', settings.commit_limit||'__COMMIT_LIMIT__');
   setValue('manual_repos', settings.manual_repos||'');
   savedRepoChecks=new Set((settings.selected_repos||'').split(/\\n+/).filter(Boolean));
+  if (window.p4RestoreSettings) p4RestoreSettings(settings);
   choose();
   if (settings.resume_run_dir) {
     const resumeSelect=document.querySelector('#resume-run-dir');
@@ -1298,7 +1304,8 @@ restoreFormSettings(loadStoredFormSettings());
 choose();
 loadResumableRuns();
 setInterval(refresh,1200); refresh();
-</script></main></body></html>""".replace("__CSRF_TOKEN__", CSRF_TOKEN).replace("__COMMIT_LIMIT__", str(COMMIT_LIMIT_DEFAULT)).replace(
+</script></main></body></html>""".replace("__P4_CHOICE__", p4_ui.CHOICE_HTML).replace("__P4_FIELDS__", p4_ui.FIELDS_HTML).replace(
+        "__P4_SCRIPT__", p4_ui.SCRIPT).replace("__CSRF_TOKEN__", CSRF_TOKEN).replace("__COMMIT_LIMIT__", str(COMMIT_LIMIT_DEFAULT)).replace(
         "__DOCKER_NOTICE__", docker_notice
     )
 
@@ -1518,6 +1525,8 @@ class Handler(BaseHTTPRequestHandler):
             "/open-output",
             "/discover/plastic",
             "/discover/svn",
+            "/discover/p4",
+            "/preview/p4",
         }:
             self.respond(HTTPStatus.NOT_FOUND, "text/plain", "Not found")
             return
@@ -1554,6 +1563,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             result = open_output_folder(output_dir)
             self.respond(HTTPStatus.OK, "application/json", json.dumps(result))
+            return
+        if path in ("/discover/p4", "/preview/p4"):
+            status, payload = (p4_ui.discover if path == "/discover/p4" else p4_ui.preview)(fields, ui_log)
+            self.respond(status, "application/json", json.dumps(payload))
             return
         if path == "/discover/svn":
             try:
@@ -1721,8 +1734,14 @@ class Handler(BaseHTTPRequestHandler):
             secret = fields.get("plastic_password", [""])[0].strip()
             if secret:
                 env_overrides["PLASTIC_PASSWORD"] = secret
+        elif mode == "p4":
+            error = p4_ui.add_to_command(fields, command, env_overrides, resume=bool(resume_run_dir),
+                                         workspaces_dir=p4_ui.default_workspaces_dir(is_docker_mode(), ROOT))
+            if error:
+                self.respond(HTTPStatus.BAD_REQUEST, "text/plain", error)
+                return
         else:
-            self.respond(HTTPStatus.BAD_REQUEST, "text/plain", "Choose Subversion or Plastic SCM.")
+            self.respond(HTTPStatus.BAD_REQUEST, "text/plain", "Choose Subversion, Plastic SCM or Perforce.")
             return
 
         # Atomically claim the single run slot: check *and* set running under one

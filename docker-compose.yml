@@ -11,8 +11,11 @@ services:
       GAME_BLAME_MAX_FILES: ${GAME_BLAME_MAX_FILES:-5000}
       # Set to 1 only for a Subversion server whose certificate you have verified yourself.
       SVN_TRUST_SERVER_CERT: ${SVN_TRUST_SERVER_CERT:-}
+      # Perforce: seconds for the history's file lists and line counts (empty: the history time limit).
+      P4_DETAIL_TIMEOUT: ${P4_DETAIL_TIMEOUT:-}
     volumes:
       - ./outputs:/app/outputs
       - ${LOCAL_SVN_WORKINGCOPIES_DIR:-./svn-workingcopies}:/data/svn-workingcopies:ro
       - ${LOCAL_PLASTIC_WORKSPACES_DIR:-./plastic-workspaces}:/data/plastic-workspaces:ro
+      - ${LOCAL_P4_WORKSPACES_DIR:-./p4-workspaces}:/data/p4-workspaces:ro
     restart: unless-stopped
