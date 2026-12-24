@@ -1,4 +1,5 @@
-# Test image: everything the test suite needs, including a Perforce server (p4d) for the throw-away test depots.
+# Test image: everything the test suite needs, including a Perforce server (p4d) for the throw-away test depots
+# and the pinned Mercurial (requirements-hg.txt).
 # It is never shipped to clients; the product image is Dockerfile.
 # The sources are mounted, not copied (.dockerignore keeps the tests out of every image):
 #   docker build -f test.Dockerfile -t game-profiler-test .
@@ -37,8 +38,8 @@ RUN set -eux; \
     chmod +x /usr/local/bin/p4 /usr/local/bin/p4d; p4 -V | tail -1; p4d -V | tail -1
 
 WORKDIR /app
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY requirements.txt requirements-hg.txt ./
+RUN pip install --no-cache-dir -r requirements.txt && pip install --no-cache-dir --require-hashes -r requirements-hg.txt
 RUN useradd -m tester && chown -R tester /app
 USER tester
 CMD ["sh", "-c", "cp -r /src/. /app/ && rm -rf /app/outputs/* && python -m unittest"]

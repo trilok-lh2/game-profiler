@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Profile game codebases kept in Subversion, Plastic SCM (Unity Version Control) or Perforce (Helix Core).
+"""Profile game codebases kept in Subversion, Plastic SCM (Unity Version Control), Perforce (Helix Core) or Mercurial.
 
 For each project: total, handwritten, generated and third-party lines of code, commit count, contributor count,
 development period, and rule-based evidence of AI-written code. Everything follows fixed rules; no LLM is used.
@@ -8,6 +8,7 @@ Usage:
   SVN_PASSWORD=... python game_profiler.py --svn-url https://host/svn/game/trunk --svn-user alice
   PLASTIC_PASSWORD=... python game_profiler.py --plastic-server host:8087 --plastic-user alice --plastic-repo game
   P4_PASSWORD=... python game_profiler.py --p4-port ssl:host:1666 --p4-user alice --p4-path //depot/Game/Main
+  python game_profiler.py --hg-repo /path/to/local/repository
 
   # Continue an interrupted run
   python game_profiler.py --resume outputs/raw-extracts/raw-extract-HOST-STAMP
@@ -36,6 +37,7 @@ from typing import Any
 import ai_evidence
 import game_metrics
 import game_sources
+import hg_metrics
 import p4_metrics
 import plastic_metrics
 import summary_xlsx
@@ -134,7 +136,8 @@ FIELD_SOURCES = {
     "open-source LICENSE / COPYING file (one in the top folder covers the whole project), or with an SPDX tag. It says how "
     "the code is licensed, not who wrote it, and overlaps the other line counts.",
     "commit_count": "Revisions of the whole project (all branches, merges included). Plastic changeset 0 is left out. "
-    "Perforce: submitted changelists of the history path (the folder above the branch, or the linked streams).",
+    "Perforce: submitted changelists of the history path (the folder above the branch, or the linked streams). "
+    "Mercurial: every shared commit up to the pin; secret (never shared) commits are left out.",
     "contributor_count": "Different account names, ignoring case. Build and bot accounts are left out and listed in game_history.json.",
     "development_period": "First to last commit date (UTC).",
     "vibe_coded": "Yes = one direct trace or a tool file (CLAUDE.md, .cursor) of an AI tool, or two "
@@ -987,7 +990,71 @@ def build_p4_targets(
     return sorted(targets, key=lambda t: t.full_name.lower())
 
 
-VCS_NAMES = {"svn": "subversion", "plastic": "plastic", "p4": "perforce"}
+def _per_repo(values: list[str], repos: list[Path], flag: str) -> tuple[str, dict[Path, str]]:
+    """``VALUE`` for every repository, or ``DIR=VALUE`` for one of them (repeatable)."""
+    default, per = "", {}
+    for item in values:
+        key, sep, value = item.rpartition("=")
+        folder = Path(key.strip()).expanduser().resolve() if sep and key.strip() else None
+        if folder is not None and folder in repos:
+            per[folder] = value.strip()
+        elif sep and key.strip() and any(ch in key for ch in "/\\"):
+            raise SystemExit(f"{flag}: {key.strip()} is not one of the repositories given")
+        elif default:
+            raise SystemExit(f"{flag} without DIR= can be given once")
+        else:
+            default = item.strip()
+    return default, per
+
+
+def build_hg_targets(
+    repos: list[str], root: str = "", *, branches: list[str] | None = None, revs: list[str] | None = None,
+    heads: list[str] | None = None,
+) -> list[RepoTarget]:
+    """One target per local repository: ``--hg-repo DIR``, or every folder with a ``.hg`` right below ``--hg-root``."""
+    folders = [Path(r).expanduser().resolve() for r in repos]
+    if root:
+        base = Path(root).expanduser().resolve()
+        if not base.is_dir():
+            raise SystemExit(f"--hg-root folder not found: {base}")
+        folders += sorted((d.resolve() for d in base.iterdir() if (d / ".hg").is_dir()), key=lambda d: d.name.lower())
+    unique: list[Path] = []
+    for folder in folders:
+        if folder not in unique:
+            unique.append(folder)
+    for folder in unique:
+        if not (folder / ".hg").is_dir():
+            raise SystemExit(f"{folder} is not the top folder of a Mercurial repository (no .hg folder)")
+    if not unique:
+        raise SystemExit("--hg-root holds no Mercurial repository" if root else "give --hg-repo or --hg-root")
+    branch_default, branch_per = _per_repo(branches or [], unique, "--hg-branch")
+    rev_default, rev_per = _per_repo(revs or [], unique, "--hg-rev")
+    heads_default, heads_per = _per_repo(heads or [], unique, "--hg-heads")
+    if len(unique) > 1 and (rev_default or heads_default):
+        raise SystemExit("--hg-rev and --hg-heads name commits of one repository: give them as DIR=VALUE")
+    targets, slugs = [], set()
+    for folder in unique:
+        slug = safe_name(folder.name) or "repo"
+        n = 2
+        while slug.lower() in slugs:
+            slug, n = f"{safe_name(folder.name)}-{n}", n + 1
+        slugs.add(slug.lower())
+        nodes = [x.strip().lower() for x in heads_per.get(folder, heads_default).replace(" ", ",").split(",") if x.strip()]
+        bad = [x for x in nodes if not hg_metrics.NODE.match(x)]
+        if bad:
+            raise SystemExit(f"--hg-heads expects full 40-character hashes, got {bad[0]!r}")
+        rev = rev_per.get(folder, rev_default)
+        branch = branch_per.get(folder, branch_default)
+        targets.append(RepoTarget(org="hg", full_name=f"hg/{slug}", vcs="hg", meta={"hg": {
+            "repo": str(folder),
+            **({"branch": branch} if branch else {}),
+            **({"rev": rev} if rev != "" else {}),
+            **({"heads": nodes} if nodes else {}),
+        }}))
+    return sorted(targets, key=lambda t: t.full_name.lower())
+
+
+VCS_NAMES = {"svn": "subversion", "plastic": "plastic", "p4": "perforce", "hg": "mercurial"}
 
 
 def empty_summary_row(target: RepoTarget) -> dict[str, Any]:
@@ -999,12 +1066,14 @@ def empty_summary_row(target: RepoTarget) -> dict[str, Any]:
 def process_repo(
     target: RepoTarget, *, run_dir: Path, clones_dir: Path, log: logging.Logger
 ) -> dict[str, Any]:
-    """One Subversion, Plastic or Perforce project: file buckets, history totals and AI evidence, by fixed rules."""
+    """One Subversion, Plastic, Perforce or Mercurial project: file buckets, history totals and AI evidence, by fixed
+    rules."""
     slug = safe_name(target.full_name.replace("/", "__"))
     project_dir = run_dir / "projects" / slug
     project_dir.mkdir(parents=True, exist_ok=True)
     scratch = clones_dir / f"{slug}-game"
     row = empty_summary_row(target)
+    source: game_sources.GameSource | None = None
     try:
         options: dict[str, Any] = dict(
             is_bot=is_bot_author, max_commits=COMMIT_DETAIL_LIMIT, timeout=HISTORY_TIMEOUT_SECONDS, log=log,
@@ -1019,6 +1088,8 @@ def process_repo(
             )
         elif target.vcs == "p4":
             source = game_sources.read_p4(p4_connection(target, log), target.meta["p4"], scratch, churn_path, **options)
+        elif target.vcs == "hg":
+            source = game_sources.read_hg(target.meta["hg"], scratch, churn_path, **options)
         else:
             raise RuntimeError(f"unsupported version-control system: {target.vcs}")
 
@@ -1057,6 +1128,7 @@ def process_repo(
                 ignore_text=source.ignore_text, log=log,
             )
         write_json(project_dir / "ai_evidence.json", evidence)
+        tree.warnings.extend(source.finish())
 
         row.update({k: loc[k] for k in ("total_loc", "handwritten_loc", "generated_loc", "third_party_loc")})
         row.update(
@@ -1074,7 +1146,10 @@ def process_repo(
         row["error_class"] = classify_error(exc)
         log.exception("FAIL %s [%s]: %s", target.full_name, row["error_class"], row["error"])
     finally:
-        shutil.rmtree(scratch, ignore_errors=True)  # only ever our own download; a local folder is never touched
+        if source is not None:
+            source.cleanup()
+        # Only ever our own download; a local folder is never touched. Never deleted through a link (hg_metrics).
+        hg_metrics.remove_tree(scratch)
     return row
 
 
@@ -1106,11 +1181,11 @@ def load_targets_from_repos_json(path: Path) -> list[RepoTarget]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         targets = [RepoTarget(org=t["org"], full_name=t["full_name"], vcs=t["vcs"], meta=t["meta"]) for t in data]
-        ok = bool(targets) and all(t.vcs in ("svn", "plastic", "p4") and t.vcs in t.meta for t in targets)
+        ok = bool(targets) and all(t.vcs in ("svn", "plastic", "p4", "hg") and t.vcs in t.meta for t in targets)
     except (OSError, ValueError, KeyError, TypeError):
         ok = False
     if not ok:
-        raise SystemExit(f"--resume: {path} does not describe a Subversion, Plastic or Perforce run")
+        raise SystemExit(f"--resume: {path} does not describe a Subversion, Plastic, Perforce or Mercurial run")
     return targets
 
 
@@ -1271,6 +1346,18 @@ def main() -> int:
                         help="Put in front of the temporary download client's name (lh2-profiler-<random>)")
     parser.add_argument("--p4-full-download", action="store_true",
                         help="Download every file, binary assets included, instead of leaving empty placeholders")
+    parser.add_argument("--hg-repo", action="append", default=[], metavar="DIR",
+                        help="Local Mercurial repository to profile (its top folder, with .hg; repeatable). Read only: "
+                        "it is read through a temporary view, its working copy is never read, and nothing is downloaded")
+    parser.add_argument("--hg-root", default="", help="Profile every Mercurial repository right below this folder")
+    parser.add_argument("--hg-branch", action="append", default=[], metavar="[DIR=]NAME",
+                        help="Branch whose newest head is measured (default: default)")
+    parser.add_argument("--hg-rev", action="append", default=[], metavar="[DIR=]REV",
+                        help="Measure the files of this commit (hash, revision number, tag or bookmark); its full hash is "
+                        "saved in hg_source.json")
+    parser.add_argument("--hg-heads", action="append", default=[], metavar="[DIR=]NODE,NODE",
+                        help="Count the commits that are ancestors of these heads: the heads saved in hg_source.json, to "
+                        "repeat a run exactly on any clone that has them")
     parser.add_argument("--ui", action="store_true", help="Open the local browser interface")
     parser.add_argument("--ui-host", default="127.0.0.1")
     parser.add_argument("--ui-port", type=int, default=8766)
@@ -1284,8 +1371,9 @@ def main() -> int:
 
     if args.workers < 1 or args.end_retry_passes < 0:
         raise SystemExit("--workers must be at least 1 and --end-retry-passes at least 0")
-    if sum(map(bool, (args.svn_url, args.plastic_server, args.p4_port or args.p4_path))) > 1:
-        raise SystemExit("--svn-url, --plastic-server and --p4-port are different version-control systems; pick one")
+    if sum(map(bool, (args.svn_url, args.plastic_server, args.p4_port or args.p4_path, args.hg_repo or args.hg_root))) > 1:
+        raise SystemExit("--svn-url, --plastic-server, --p4-port and --hg-repo are different version-control systems; "
+                         "pick one")
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     if args.resume:
@@ -1308,8 +1396,11 @@ def main() -> int:
                 workspaces=args.p4_workspace, fingerprint=args.p4_fingerprint, client_prefix=args.p4_client_prefix,
                 full_download=args.p4_full_download,
             )
+        elif args.hg_repo or args.hg_root:
+            all_targets = build_hg_targets(args.hg_repo, args.hg_root, branches=args.hg_branch, revs=args.hg_rev,
+                                           heads=args.hg_heads)
         else:
-            raise SystemExit("Nothing to profile: give --svn-url, --plastic-server, --p4-port, --resume or --ui")
+            raise SystemExit("Nothing to profile: give --svn-url, --plastic-server, --p4-port, --hg-repo, --resume or --ui")
         run_dir = args.output_dir / f"raw-extract-{safe_name(all_targets[0].org)}-{stamp}"
 
     vcs = all_targets[0].vcs
@@ -1323,6 +1414,9 @@ def main() -> int:
     if vcs == "p4" and not p4_metrics.p4_available():
         raise SystemExit("The `p4` command (Perforce client) is missing. Close the profiler and start it with run.bat, run.sh "
                          "or run.command, which set it up (https://www.perforce.com/downloads/helix-command-line-client-p4).")
+    if vcs == "hg" and not hg_metrics.hg_available():
+        raise SystemExit("Mercurial is missing. Close the profiler and start it with run.bat, run.sh or run.command, which "
+                         "set it up (or: python -m pip install --require-hashes -r requirements-hg.txt).")
     if not shutil.which("scc"):
         raise SystemExit("The `scc` command is not on PATH (https://github.com/boyter/scc).")
 
@@ -1367,7 +1461,7 @@ def main() -> int:
         f"To continue an interrupted or partial run:\n  python game_profiler.py --resume {run_dir}\n",
         encoding="utf-8",
     )
-    shutil.rmtree(clones_dir, ignore_errors=True)
+    hg_metrics.remove_tree(clones_dir)  # a view a killed run left there is unlinked first, never deleted through
 
     progress = checkpoint.progress_snapshot()
     manifest = {
