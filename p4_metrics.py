@@ -683,6 +683,7 @@ _WHOLE_RUN = re.compile(r"password|P4PASSWD|ticket|session has expired|login|con
 
 def describe_files(
     conn: P4Conn, changes: list[int], timeout: float = 1800, log: logging.Logger | None = None,
+    tick: Callable[[int, int, str], None] | None = None,
 ) -> tuple[dict[int, list[dict[str, Any]]], dict[str, list[int]]]:
     """``({change: [{depot, action, type, rev, size}]}, gaps)``, ``DESCRIBE_MAX_FILES`` files each.
 
@@ -721,6 +722,8 @@ def describe_files(
     gaps: Gaps = {"timed_out": [], "failed": [], "no_record": []}
     with ThreadPoolExecutor(P4_PARALLEL) as pool:
         for n, (part, part_gaps) in enumerate(pool.map(describe, batches)):
+            if tick is not None:
+                tick(min(len(changes), n * DESCRIBE_BATCH), len(changes), "changelists")
             out.update(part)
             for key, ids in part_gaps.items():
                 gaps[key].extend(ids)
@@ -732,6 +735,15 @@ def describe_files(
         log.warning("p4: %s of %s changelists have no file list: %s", f"{sum(map(len, gaps.values())):,}",
                     f"{len(changes):,}", ", ".join(f"{k}={len(v)}" for k, v in gaps.items() if v))
     return out, gaps
+
+
+def _action_word(action: str) -> str:
+    """A Perforce file action in the words the Subversion and Plastic exporters use."""
+    if action in REMOVED_ACTIONS:
+        return "deleted"
+    if action in ("add", "branch", "move/add", "import"):
+        return "added"
+    return "modified"
 
 
 _HEADER = re.compile(r"^Change (\d+) by ")
@@ -775,15 +787,18 @@ def export_commits_jsonl(
     conn: P4Conn, scope: Scope, out_path: Path, *, changes: list[dict[str, Any]],
     files_of: dict[int, list[dict[str, Any]]], is_bot: Callable[[str, str], bool], max_commits: int = 0,
     timeout: float = 1800, log: logging.Logger | None = None, write_json: Callable[[Path, Any], None] | None = None,
+    details: bool = True, tick: Callable[[int, int, str], None] | None = None,
 ) -> tuple[int, list[dict[str, str]], dict[str, int]]:
-    """Per-changelist file churn as JSONL, in the shape of the Subversion and Plastic exporters.
+    """One JSON object per changelist, with its full message and changed files and, with ``details``, its file
+    churn: in the shape of the Subversion and Plastic exporters. Without ``details`` no line is counted and no
+    file is printed: the file lists in ``files_of`` already show the merges.
 
     Returns ``(records written, integration changelists, line-count gaps)``. ``changes`` is newest first. Only the
     history path's files count; paths are relative to ``scope.history_root``. An integration changelist is a merge
     and carries no file list. Past ``max_commits`` only the newest changelists get line counts. A changelist without
     a file list in ``files_of`` gets none. Line counts that are not read within ``timeout`` are left at 0 and counted
     in the gaps: ``{"counted": changelists asked for, "timed_out": ..., "failed": ...}``."""
-    capped = bool(max_commits and len(changes) > max_commits)
+    capped = bool(details and max_commits and len(changes) > max_commits)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + timeout
     budget = {"left": P4_PRINT_LIMIT, "over_budget": 0, "unreadable": 0, "not_text_or_large": 0}
@@ -797,7 +812,7 @@ def export_commits_jsonl(
     merges: list[dict[str, str]] = []
     is_merge = {c["change"]: any(f["action"] in INTEGRATION_ACTIONS for f in scoped(c["change"])) for c in changes}
     detail = [c["change"] for i, c in enumerate(changes)
-              if (not capped or i < max_commits) and not is_merge[c["change"]] and c["change"] in files_of]
+              if details and (not capped or i < max_commits) and not is_merge[c["change"]] and c["change"] in files_of]
 
     def summary(batch: list[int]) -> dict[int, dict[str, list[int]]]:
         left = deadline - time.monotonic()
@@ -842,7 +857,9 @@ def export_commits_jsonl(
 
     counts: dict[int, dict[str, list[int]]] = {}
     with ThreadPoolExecutor(P4_PARALLEL) as pool:
-        for part in pool.map(summary, [detail[i:i + DESCRIBE_BATCH] for i in range(0, len(detail), DESCRIBE_BATCH)]):
+        for n, part in enumerate(pool.map(summary, [detail[i:i + DESCRIBE_BATCH] for i in range(0, len(detail), DESCRIBE_BATCH)])):
+            if tick is not None:
+                tick(min(len(detail), n * DESCRIBE_BATCH), len(detail), "changelists counted")
             counts.update(part)
         wanted = set(detail)
         printed: dict[tuple[int, str], Any] = {}
@@ -855,8 +872,8 @@ def export_commits_jsonl(
         count = 0
         with out_path.open("w", encoding="utf-8") as fh:
             for i, c in enumerate(changes):
-                if log is not None and i and i % 5000 == 0:
-                    log.info("p4 %s: described %s of %s changelists", scope.label(), f"{i:,}", f"{len(changes):,}")
+                if tick is not None:
+                    tick(i, len(changes), "changelists")
                 name = c["user"] or "(unknown)"
                 files: list[dict[str, Any]] = []
                 if is_merge[c["change"]]:
@@ -875,16 +892,22 @@ def export_commits_jsonl(
                             add, dele = diff.get(f["depot"], (0, 0))
                         files.append({"path": rel, "additions": add, "deletions": dele})
                     files.sort(key=lambda x: x["path"])
-                fh.write(json.dumps({
+                record = {
                     "sha": str(c["change"]), "author_name": name, "author_email": "", "author_date": c["date"],
-                    "subject": c["subject"], "is_bot": bool(is_bot(name, "")), "files": files,
-                    "additions": sum(f["additions"] for f in files), "deletions": sum(f["deletions"] for f in files),
-                }, ensure_ascii=False) + "\n")
+                    "subject": c["subject"], "message": c["desc"], "is_bot": bool(is_bot(name, "")),
+                }
+                changed = [{"path": unescape(f["depot"][len(scope.history_root):]), "action": _action_word(f["action"])}
+                           for f in scoped(c["change"])]
+                record.update(files_changed=len(changed), changed_files=sorted(changed, key=lambda x: x["path"]))
+                if details:
+                    record.update(files=files, additions=sum(f["additions"] for f in files),
+                                  deletions=sum(f["deletions"] for f in files))
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
                 count += 1
 
     meta = {
         "total_commits": len(changes),
-        "detail_commits_exported": min(len(changes), max_commits) if capped else len(changes),
+        "detail_commits_exported": 0 if not details else min(len(changes), max_commits) if capped else len(changes),
         "capped": capped, "detail_limit": max_commits or None,
         "files_over_print_budget": budget["over_budget"], "files_unreadable": budget["unreadable"],
         "added_or_deleted_files_not_counted": budget["not_text_or_large"],
@@ -1201,7 +1224,7 @@ def download(
     """Download the ``wanted`` tree paths of ``files`` at their exact revisions through a temporary client, and leave
     an empty placeholder for every other file, so the tree has every name of the project but not the bytes of
     what is not needed. ``dest`` is scratch (the caller deletes it). The temporary client is always deleted;
-    ``sync -p`` keeps the server from recording what it holds."""
+    ``sync -p`` keeps the server from recording what it holds. ``progress_every`` 0: no progress lines of its own."""
     if dest.exists():
         _force_rmtree(dest)
     dest.mkdir(parents=True)
@@ -1243,7 +1266,8 @@ def download(
                     log.info("p4 %s: downloaded %s files / %s after %ds", scope.path, f"{done_files:,}",
                              human_bytes(done_bytes), int(time.monotonic() - started))
 
-        threading.Thread(target=report, daemon=True).start()
+        if progress_every > 0:
+            threading.Thread(target=report, daemon=True).start()
         deadline = time.monotonic() + timeout
         with tempfile.TemporaryDirectory(prefix="p4-list-") as tmp:
             for i in range(0, len(wanted), SYNC_BATCH):

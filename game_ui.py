@@ -8,6 +8,7 @@ import json
 import os
 import platform
 import re
+import time
 import secrets
 import shutil
 import subprocess
@@ -27,7 +28,6 @@ from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parent
 EXTRACTOR = ROOT / "game_profiler.py"
-COMMIT_LIMIT_DEFAULT = 1000
 DEFAULT_OUTPUT = ROOT / "outputs" / "raw-extracts"
 SUPPORT_LOG_DIR = DEFAULT_OUTPUT / "support-logs"
 UI_LOG_PATH = SUPPORT_LOG_DIR / "ui.log"
@@ -226,17 +226,6 @@ def merge_repo_selectors(*groups: list[str]) -> list[str]:
     return merged
 
 
-def commit_limit(text: str) -> int:
-    """How many of the newest commits get line details; empty means the default, 0 means all."""
-    try:
-        number = int(text.strip() or COMMIT_LIMIT_DEFAULT)
-    except ValueError:
-        number = -1
-    if not 0 <= number <= 1_000_000:
-        raise ValueError("Commits with line details must be a whole number, 0 or more.")
-    return number
-
-
 def extract_form_settings(fields: dict[str, list[str]]) -> dict[str, Any]:
     def text(name: str) -> str:
         return fields.get(name, [""])[0].strip()
@@ -250,7 +239,6 @@ def extract_form_settings(fields: dict[str, list[str]]) -> dict[str, Any]:
         "plastic_user": text("plastic_user"),
         "plastic_tree_source": "local" if text("plastic_tree_source") == "local" else "download",
         "workers": text("workers") or "4",
-        "commit_limit": text("commit_limit") or str(COMMIT_LIMIT_DEFAULT),
         "resume_run_dir": text("resume_run_dir"),
         "selected_repos": "\n".join(extract_selected_repos(fields)),
         "manual_repos": "\n".join(parse_repo_selectors(text("manual_repos"))),
@@ -271,22 +259,30 @@ def is_under_archive(path: Path) -> bool:
     return resolved == archive_root or archive_root in resolved.parents
 
 
+_STEP = re.compile(r"\[([^\]]+)\] step (\d+)/(\d+) (.+)")
+
+
 def compute_progress(log_lines: list[str], run_dir: str | None = None) -> dict[str, Any]:
     total = 0
     completed = 0
     failed = 0
     current = ""
     error_classes: dict[str, int] = {}
+    active: dict[str, tuple[int, int, str]] = {}  # project -> step, number of steps, what it says now
     for line in log_lines:
+        if step := _STEP.search(line):
+            active[step.group(1)] = (int(step.group(2)), int(step.group(3)), step.group(4).strip())
         match = re.search(r"Extracting (\d+) repos", line)
         if match:
             total = int(match.group(1))
         if " OK " in line:
             completed += 1
             current = line.split(" OK ", 1)[1].split(":", 1)[0].strip()
+            active.pop(current, None)
         elif "FAIL " in line:
             failed += 1
             current = line.split("FAIL ", 1)[1].split(":", 1)[0].strip()
+            active.pop(current.split(" [", 1)[0], None)
             class_match = re.search(r"FAIL \S+ \[([^\]]+)\]", line)
             if class_match:
                 error_class = class_match.group(1)
@@ -314,7 +310,9 @@ def compute_progress(log_lines: list[str], run_dir: str | None = None) -> dict[s
                         error_class = str(meta.get("error_class") or "unknown")
                         error_classes[error_class] = error_classes.get(error_class, 0) + 1
     done = completed + failed
-    percent = int((done / total) * 100) if total else 0
+    # A project under way counts for the steps behind it, so one large project does not sit at 0 % until it is done.
+    under_way = sum((number - 1) / of for number, of, _ in active.values())
+    percent = min(100, int((done + under_way) / total * 100)) if total else 0
     return {
         "total": total,
         "completed": completed,
@@ -322,6 +320,7 @@ def compute_progress(log_lines: list[str], run_dir: str | None = None) -> dict[s
         "done": done,
         "percent": percent,
         "current": current,
+        "steps": [{"project": name, "text": f"Step {number} of {of}: {text}"} for name, (number, of, text) in active.items()],
         "error_classes": error_classes,
     }
 
@@ -554,7 +553,11 @@ def finalize_run_state(log_lines: list[str], returncode: int) -> None:
     )
 
 
+LAST_LINE = [time.monotonic()]  # when the run last said something
+
+
 def add_log(line: str) -> None:
+    LAST_LINE[0] = time.monotonic()
     with LOCK:
         STATE["log"].append(redact_secrets(line.rstrip()))
         STATE["log"] = STATE["log"][-500:]
@@ -859,8 +862,6 @@ __DOCKER_NOTICE__
     <p class="notice" id="repo-selection-help"></p>
   </div>
   <label class="field">Parallel workers</label><input name="workers" type="number" value="4" min="1" max="20">
-  <label class="field">Newest commits to read in detail</label><input name="commit_limit" type="number" value="__COMMIT_LIMIT__" min="0" max="1000000">
-  <p class="notice">Lines added and removed are read for this many of the newest commits. Line counts, commit count, contributors and dates always cover the whole project. A higher number is more thorough but slower, about a second per commit on a slow server. <strong>0</strong> reads every commit, which can hit the time limit on a long history.</p>
   <div id="resume-card" style="margin-top:18px">
     <label class="field">Resume previous run</label>
     <select name="resume_run_dir" id="resume-run-dir"><option value="">Start a new run</option></select>
@@ -871,7 +872,7 @@ __DOCKER_NOTICE__
   <p id="form-error" class="form-error hidden"></p>
   <p class="notice">The browser interface only listens on this computer. Keep this page open while the analysis runs. You can download a partial summary or archive zip while a run is in progress. If something fails, use <strong>Download support logs</strong> and send that zip (it does not include passwords).</p>
 </div></form>
-<div class="card"><span id="status" class="status">Ready</span><p id="run-meta" class="run-meta hidden"></p><div id="progress-wrap" class="progress-wrap hidden"><div id="progress-bar"></div></div><p id="progress-label" class="progress-label hidden"></p><pre id="log">No analysis has started.</pre>
+<div class="card"><span id="status" class="status">Ready</span><p id="run-meta" class="run-meta hidden"></p><div id="progress-wrap" class="progress-wrap hidden"><div id="progress-bar"></div></div><p id="progress-label" class="progress-label hidden"></p><p id="activity" class="notice hidden" style="white-space:pre-line"></p><pre id="log">No analysis has started.</pre>
 <div class="actions" style="margin-top:12px">
   <a id="download-partial-summary" class="button-link secondary disabled" href="#">Download partial summary</a>
   <a id="download-partial-zip" class="button-link secondary disabled" href="#">Download partial archive zip</a>
@@ -1054,7 +1055,6 @@ function readFormSettings(){
     plastic_user:data.get('plastic_user')||'',
     plastic_tree_source:data.get('plastic_tree_source')||'download',
     workers:data.get('workers')||'4',
-    commit_limit:data.get('commit_limit')||'__COMMIT_LIMIT__',
     resume_run_dir:data.get('resume_run_dir')||'',
     selected_repos:getSelectedRepos().join('\\n'),
     manual_repos:getManualRepos().join('\\n'),
@@ -1074,7 +1074,6 @@ function restoreFormSettings(settings){
   setValue('plastic_user', settings.plastic_user||'');
   setValue('plastic_tree_source', settings.plastic_tree_source||'download');
   setValue('workers', settings.workers||'4');
-  setValue('commit_limit', settings.commit_limit||'__COMMIT_LIMIT__');
   setValue('manual_repos', settings.manual_repos||'');
   savedRepoChecks=new Set((settings.selected_repos||'').split(/\\n+/).filter(Boolean));
   if (window.p4RestoreSettings) p4RestoreSettings(settings);
@@ -1212,13 +1211,28 @@ async function refresh(){
   progressLabel.classList.toggle('hidden', !showProgress);
   if (showProgress) {
     progressBar.style.width=(progress.percent||0)+'%';
-    const current=progress.current ? ' · current: '+progress.current : '';
+    const current=progress.current ? ' · last finished: '+progress.current : '';
     const classes=progress.error_classes && Object.keys(progress.error_classes).length
       ? ' · errors: '+Object.entries(progress.error_classes).map(([k,v])=>k+'='+v).join(', ')
       : '';
     progressLabel.textContent=(progress.done||0)+' / '+progress.total+' repositories'+current+classes;
   }
-  document.querySelector('#log').textContent=(data.log||[]).join('\\n') || 'No analysis has started.';
+  const activity=document.querySelector('#activity');
+  activity.classList.toggle('hidden', !data.running);
+  if (data.running) {
+    const span=s=>s>=60 ? Math.floor(s/60)+' min '+(s%60)+' s' : s+' s';
+    const ran=data.started_at ? Math.max(0, Math.floor((Date.now()-new Date(data.started_at))/1000)) : 0;
+    const steps=progress.steps||[];
+    activity.textContent=['Running for '+span(ran)+' · last update '+span(data.quiet_seconds||0)+' ago',
+      ...steps.map(s=>(steps.length>1 ? s.project+' · ' : '')+s.text)].join('\\n');
+  }
+  const logBox=document.querySelector('#log');
+  const logText=(data.log||[]).join('\\n') || 'No analysis has started.';
+  if (logBox.textContent!==logText) {
+    const follow=logBox.scrollHeight-logBox.scrollTop-logBox.clientHeight<40;  // stay put when the reader scrolled up
+    logBox.textContent=logText;
+    if (follow) logBox.scrollTop=logBox.scrollHeight;
+  }
   document.querySelector('#start').disabled=data.running;
   showFormError(data.last_error||'');
   const token='csrf_token=__CSRF_TOKEN__';
@@ -1318,7 +1332,7 @@ setInterval(refresh,1200); refresh();
 </script></main></body></html>""".replace("__P4_CHOICE__", p4_ui.CHOICE_HTML).replace("__P4_FIELDS__", p4_ui.FIELDS_HTML).replace(
         "__P4_SCRIPT__", p4_ui.SCRIPT).replace("__HG_CHOICE__", hg_ui.CHOICE_HTML).replace(
         "__HG_FIELDS__", hg_ui.FIELDS_HTML.replace("__HG_REPOS_DIR__", html.escape(hg_repos_dir()))).replace(
-        "__HG_SCRIPT__", hg_ui.SCRIPT).replace("__CSRF_TOKEN__", CSRF_TOKEN).replace("__COMMIT_LIMIT__", str(COMMIT_LIMIT_DEFAULT)).replace(
+        "__HG_SCRIPT__", hg_ui.SCRIPT).replace("__CSRF_TOKEN__", CSRF_TOKEN).replace(
         "__DOCKER_NOTICE__", docker_notice
     )
 
@@ -1379,6 +1393,7 @@ class Handler(BaseHTTPRequestHandler):
                     safe_state.get("log") or [],
                     run_dir=str(run_dir_value) if run_dir_value else None,
                 )
+                safe_state["quiet_seconds"] = int(time.monotonic() - LAST_LINE[0])
                 if is_docker_mode():
                     safe_state["host_output_hint"] = os.environ.get(
                         "HOST_OUTPUT_HINT", "./outputs/raw-extracts"
@@ -1656,11 +1671,6 @@ class Handler(BaseHTTPRequestHandler):
         if not 1 <= workers_number <= 20:
             self.respond(HTTPStatus.BAD_REQUEST, "text/plain", "Workers must be between 1 and 20.")
             return
-        try:
-            newest_commits = commit_limit(fields.get("commit_limit", [""])[0])
-        except ValueError as exc:
-            self.respond(HTTPStatus.BAD_REQUEST, "text/plain", str(exc))
-            return
         if resume_run_dir:
             resume_path = Path(resume_run_dir)
             if not resume_path.is_dir() or not is_under_archive(resume_path):
@@ -1683,7 +1693,8 @@ class Handler(BaseHTTPRequestHandler):
 
         # Passwords travel to the child via the
         # environment only — never argv — so they stay out of logs and archives.
-        env_overrides: dict[str, str] = {"EXTRACT_COMMIT_DETAIL_LIMIT": str(newest_commits)}
+        # The page never asks for the lines changed in each commit: that is one slow request per commit.
+        env_overrides: dict[str, str] = {"EXTRACT_COMMIT_DETAIL_LIMIT": "0"}
 
         if mode == "svn":
             sv_base = fields.get("svn_url", [""])[0].strip()

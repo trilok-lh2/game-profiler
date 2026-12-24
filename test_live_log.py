@@ -37,13 +37,10 @@ class LiveLogTests(unittest.TestCase):
                     self.assertIsNone(ui.live_log_path())
 
 
-class CommitLimitTests(unittest.TestCase):
-    def test_default_edited_and_wrong_values(self) -> None:
-        self.assertEqual([ui.commit_limit(v) for v in ("", " 250 ", "0")], [1000, 250, 0])
-        for bad in ("-1", "ten", "1.5"):
-            with self.assertRaises(ValueError):
-                ui.commit_limit(bad)
-        self.assertEqual(ui.extract_form_settings({})["commit_limit"], "1000")
+class CommitDetailTests(unittest.TestCase):
+    def test_an_old_remembered_setting_cannot_bring_the_slow_reading_back(self) -> None:
+        self.assertNotIn("commit_limit", ui.page())
+        self.assertNotIn("commit_limit", ui.extract_form_settings({"commit_limit": ["1000"]}))
 
 
 class WorkspaceDirTests(unittest.TestCase):

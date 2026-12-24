@@ -42,6 +42,7 @@ import p4_metrics
 import plastic_metrics
 import summary_xlsx
 import svn_metrics
+from progress import Steps
 
 # Extra passes at the end of a run over projects that failed with a retryable error.
 DEFAULT_END_RETRY_PASSES = 1
@@ -54,8 +55,8 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-# Newest commits that get line counts per file (0 = all), and time limits in seconds.
-COMMIT_DETAIL_LIMIT = _env_int("EXTRACT_COMMIT_DETAIL_LIMIT", 1000)
+# Newest commits that get line counts per file (0 = none: the log is enough), and time limits in seconds.
+COMMIT_DETAIL_LIMIT = _env_int("EXTRACT_COMMIT_DETAIL_LIMIT", 0)
 HISTORY_TIMEOUT_SECONDS = _env_int("EXTRACT_HISTORY_TIMEOUT", 900)
 SCC_TIMEOUT_SECONDS = _env_int("EXTRACT_SCC_TIMEOUT", 600)
 RETRYABLE_ERROR_CLASSES = frozenset({"timeout", "network", "filesystem"})
@@ -105,6 +106,9 @@ class RedactingFormatter(logging.Formatter):
 
 # total_loc = handwritten + generated + third_party.
 # The rules are in game_metrics.py and ai_evidence.py.
+# The brackets say what is counted, because no column here is a pull request: neither system has them by that name.
+MERGE_COLUMN = "merge_count (recorded merges)"
+REVIEW_COLUMN = "review_count (Plastic code reviews)"
 SUMMARY_FIELDS = [
     "org",
     "repo",
@@ -115,6 +119,8 @@ SUMMARY_FIELDS = [
     "third_party_loc",
     "open_source_loc_pct",
     "commit_count",
+    MERGE_COLUMN,
+    REVIEW_COLUMN,
     "contributor_count",
     "development_period",
     "vibe_coded",
@@ -129,7 +135,8 @@ FIELD_SOURCES = {
     "total_loc": "scc code lines (no blanks or comments) of code and shader files. handwritten + generated + third_party.",
     "handwritten_loc": "The project's own source: every code file no generated or third-party rule matched. Can include "
     "AI-written code.",
-    "generated_loc": "Files written by a tool: generator headers and file names, engine build folders, minified files.",
+    "generated_loc": "Files written by a tool: generator headers and file names, engine build folders, "
+    "files signed by a build tool (automake, Bison ...), minified files.",
     "third_party_loc": "Known package and vendor folders, externals from other repositories, Asset Store and marketplace "
     "origins, a checked-in engine, open-source licences below the project's top level.",
     "open_source_loc_pct": "Same as in codebase-profiler: share of code lines in package-manager folders, under a folder with an "
@@ -138,6 +145,13 @@ FIELD_SOURCES = {
     "commit_count": "Revisions of the whole project (all branches, merges included). Plastic changeset 0 is left out. "
     "Perforce: submitted changelists of the history path (the folder above the branch, or the linked streams). "
     "Mercurial: every shared commit up to the pin; secret (never shared) commits are left out.",
+    MERGE_COLUMN: "Merges recorded by the version-control system, on any branch: Subversion and Plastic merges, Perforce "
+    "changelists that integrate files from another branch, Mercurial commits with two parents. Creating a branch or tag "
+    "does not count. Not the same as pull requests: bringing a branch up to date is a merge too, and work committed "
+    "straight to trunk has none.",
+    REVIEW_COLUMN: "Code reviews in Plastic, whatever their status: its closest match to pull requests. Empty for "
+    "Subversion and Mercurial, which have no reviews, for Perforce (its reviews are in Swarm, a separate server that is "
+    "not read), and when the Plastic server could not list them (see warnings). 0 = the team made none.",
     "contributor_count": "Different account names, ignoring case. Build and bot accounts are left out and listed in game_history.json.",
     "development_period": "First to last commit date (UTC).",
     "vibe_coded": "Yes = one direct trace or a tool file (CLAUDE.md, .cursor) of an AI tool, or two "
@@ -348,11 +362,12 @@ def classify_error(exc: BaseException) -> str:
             "permission denied",
             "access denied",
             "bad credentials",
+            "invalid password",
             "invalid token",
         )
     ):
         return "auth"
-    if "404" in text or "not found" in text or "does not exist" in text:
+    if "404" in text or "not found" in text or "does not exist" in text or "couldn't be found" in text:
         return "not_found"
     if any(
         token in text
@@ -370,6 +385,7 @@ def classify_error(exc: BaseException) -> str:
             "network",
             "connection",
             "could not resolve",
+            "truncated",
             "temporary failure",
             "tls",
             "ssl",
@@ -1074,8 +1090,11 @@ def process_repo(
     scratch = clones_dir / f"{slug}-game"
     row = empty_summary_row(target)
     source: game_sources.GameSource | None = None
+    steps = Steps(log, target.full_name)
     try:
+        steps.start(1, "Connecting and reading the commit log")
         options: dict[str, Any] = dict(
+            steps=steps,
             is_bot=is_bot_author, max_commits=COMMIT_DETAIL_LIMIT, timeout=HISTORY_TIMEOUT_SECONDS, log=log,
             write_json=write_json,
         )
@@ -1095,9 +1114,10 @@ def process_repo(
 
         history = game_metrics.history_summary(source.commits, is_bot_author)
         history.update(measured_branch=source.branch, measured_revision=source.revision,
-                       tree_source=source.tree_source, merge_commits=source.merges)
+                       tree_source=source.tree_source, merge_commits=source.merges, code_reviews=source.reviews)
         write_json(project_dir / "game_history.json", history)
 
+        steps.start(5, "Counting and sorting the lines of code")
         tree = game_metrics.classify(
             source.tree,
             external_dirs=source.external_dirs,
@@ -1121,27 +1141,31 @@ def process_repo(
         row["open_source_loc_pct"] = loc["open_source_loc_pct"] = open_source_loc_pct(source.tree)
         write_json(project_dir / "game_loc.json", loc)
 
+        steps.start(6, "Checking who wrote the code, and signs of AI")
         with churn_path.open(encoding="utf-8") as handle:
             evidence = ai_evidence.analyse(
                 tree, ai_evidence.load_commits(source.commits), churn=(json.loads(line) for line in handle),
                 last_change=source.last_change, to_tree_path=source.to_tree_path, blame=source.blame,
-                ignore_text=source.ignore_text, log=log,
+                ignore_text=source.ignore_text, log=log, tick=steps.tick,
             )
         write_json(project_dir / "ai_evidence.json", evidence)
         tree.warnings.extend(source.finish())
 
         row.update({k: loc[k] for k in ("total_loc", "handwritten_loc", "generated_loc", "third_party_loc")})
+        row.update({MERGE_COLUMN: source.merges, REVIEW_COLUMN: "" if source.reviews is None else source.reviews})
         row.update(
             commit_count=history["total_commits"], contributor_count=history["contributor_count"],
             development_period=history["development_period"], vibe_coded=evidence["vibe_coded"],
             vibe_reason=evidence["vibe_reason"],
             warnings="; ".join(tree.warnings),
         )
+        steps.close()
         for warning in tree.warnings:
             log.warning("%s: %s", target.full_name, warning)
         log.info("OK %s: total_loc=%s handwritten=%s commits=%s vibe_coded=%s", target.full_name, row["total_loc"],
                  row["handwritten_loc"], row["commit_count"], row["vibe_coded"])
     except Exception as exc:
+        steps.close(finished=False)
         row["error"] = redact_secrets(str(exc))[:500]
         row["error_class"] = classify_error(exc)
         log.exception("FAIL %s [%s]: %s", target.full_name, row["error_class"], row["error"])

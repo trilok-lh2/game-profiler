@@ -31,11 +31,21 @@ from typing import Any, Callable, Iterator
 from urllib.parse import quote, unquote, urlsplit
 
 DIFF_WORKERS = 6
+ACTIONS = {"A": "added", "M": "modified", "D": "deleted", "R": "replaced"}
+MERGE_PATHS_MAX = 5  # paths of one revision looked at: a merge is recorded on its target, not on every file
+DROPPED_TRIES = 5  # attempts in a row that bring nothing new before a dropped connection counts as a failure
+RETRY_PAUSE = 3.0  # seconds, times the number of the attempt
 MERGEINFO = "svn:mergeinfo"
+# The server or the network ended the answer early: truncated body, reset, or timed-out connection.
+_DROPPED = re.compile(r"E120106|E120108|E175012|E000104|E000110|E730054|E730060|truncated HTTP|connection (?:was )?(?:reset|closed)", re.I)
 
 
 class SvnError(RuntimeError):
     """An svn command failed; the message is safe to show (no credentials in it)."""
+
+
+class SvnDropped(SvnError):
+    """The connection ended before the answer was complete; asking again can work."""
 
 
 @dataclass
@@ -86,16 +96,28 @@ def _scrub(conn: SvnConn, text: str) -> str:
 
 
 def run_svn(conn: SvnConn, *args: str, timeout: int = 300, check: bool = True, binary: bool = False) -> Any:
+    """Output of one svn command. Every command here only reads, so a dropped connection is simply tried again."""
+    for attempt in range(1, DROPPED_TRIES + 1):
+        try:
+            return _run_once(conn, *args, timeout=timeout, check=check, binary=binary)
+        except SvnDropped:
+            if attempt == DROPPED_TRIES or args[0] == "checkout":  # checkout_head continues a checkout itself
+                raise
+            time.sleep(RETRY_PAUSE * attempt)
+
+
+def _run_once(conn: SvnConn, *args: str, timeout: int, check: bool, binary: bool) -> Any:
     proc = subprocess.run(
         ["svn", *args, *conn.base()],
         input=(conn.password + "\n").encode() if conn.password else None,
         capture_output=True, timeout=timeout, env={**os.environ, "LC_ALL": "C"},
     )
     if proc.returncode != 0 and check:
-        msg = _scrub(conn, (proc.stderr or proc.stdout).decode("utf-8", "replace").strip())
+        msg = _scrub(conn, proc.stderr.decode("utf-8", "replace").strip()) or "svn stopped without a message (connection lost?)"
         if "certificate" in msg.lower():
             msg += " (verify the server, then set SVN_TRUST_SERVER_CERT=1 to accept it)"
-        raise SvnError(f"svn {args[0] if args else ''} failed: {msg[:300]}")
+        kind = SvnDropped if _DROPPED.search(msg) or not proc.stderr.strip() else SvnError
+        raise kind(f"svn {args[0] if args else ''} failed: {msg[:300]}")
     return proc.stdout if binary else proc.stdout.decode("utf-8", "replace")
 
 
@@ -149,7 +171,7 @@ def iter_revisions(
             paths.append({
                 "path": path[len(prefix):] if path.startswith(prefix) else "",
                 "action": p.get("action", ""), "kind": p.get("kind", ""),
-                "copyfrom": bool(p.get("copyfrom-path")),
+                "copyfrom": bool(p.get("copyfrom-path")), "prop_mods": p.get("prop-mods") == "true",
             })
         msg = (entry.findtext("msg") or "").strip()
         yield {
@@ -211,19 +233,25 @@ def export_commits_jsonl(
     conn: SvnConn, url: str, out_path: Path, *, changes: list[dict[str, Any]],
     is_bot: Callable[[str, str], bool], max_commits: int = 0, timeout: int = 1800,
     log: logging.Logger | None = None, write_json: Callable[[Path, Any], None] | None = None,
-    rev: str = "",
+    rev: str = "", details: bool = True, tick: Callable[[int, int, str], None] | None = None,
 ) -> tuple[int, list[dict[str, str]]]:
-    """Per-revision file churn as JSONL.
+    """One JSON object per revision, with its full message and, with ``details``, its file churn.
 
-    Returns ``(records written, merge revisions)``. ``changes`` is newest first; ``rev`` pins the URL."""
-    capped = bool(max_commits and len(changes) > max_commits)
+    Returns ``(records written, merge revisions)``. ``changes`` is newest first; ``rev`` pins the URL. Without
+    ``details`` the log is enough, except for the few revisions that may record a merge: their properties are read."""
+    capped = bool(details and max_commits and len(changes) > max_commits)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + timeout
     failed = 0
 
     def diff_of(change: dict[str, Any]) -> tuple[dict[str, list[int]], bool] | None:
         try:
-            return parse_diff(run_svn(conn, "diff", "-c", str(change["change"]), at_revision(url, rev), timeout=600))
+            number = str(change["change"])
+            if details:
+                return parse_diff(run_svn(conn, "diff", "-c", number, at_revision(url, rev), timeout=600))
+            # Only the changed folders themselves: a diff of the whole project takes seconds even for properties.
+            where = [f"{url}/{quote(p)}".rstrip("/") + f"@{number}" for p in merge_paths(change)[:MERGE_PATHS_MAX]]
+            return parse_diff(run_svn(conn, "diff", "--properties-only", "--depth", "empty", "-c", number, *where, timeout=600))
         except (SvnError, subprocess.TimeoutExpired):
             return None
 
@@ -232,13 +260,13 @@ def export_commits_jsonl(
     with out_path.open("w", encoding="utf-8") as fh, ThreadPoolExecutor(DIFF_WORKERS) as pool:
         futures = {}
         for i, c in enumerate(changes):
-            if not is_layout_copy(c) and (not capped or i < max_commits):
+            if not is_layout_copy(c) and (not capped or i < max_commits) and (details or merge_paths(c)):
                 futures[c["change"]] = pool.submit(diff_of, c)
         for i, c in enumerate(changes):
             if time.monotonic() > deadline:
                 raise subprocess.TimeoutExpired("svn diff", timeout)
-            if log is not None and i and i % 500 == 0:
-                log.info("svn %s: described %s of %s revisions", url, f"{i:,}", f"{len(changes):,}")
+            if tick is not None:
+                tick(i, len(changes), "commits")
             name = c["user"] or "(unknown)"
             files: list[dict[str, Any]] = []
             merge = is_layout_copy(c)
@@ -257,17 +285,22 @@ def export_commits_jsonl(
                         )
             if merge:
                 merges.append({"sha": str(c["change"]), "date": c["date"], "author": name,
-                               "subject": c["subject"], "kind": "merge"})
-            fh.write(json.dumps({
+                               "subject": c["subject"], "kind": "copy" if is_layout_copy(c) else "merge"})
+            record = {
                 "sha": str(c["change"]), "author_name": name, "author_email": "", "author_date": c["date"],
-                "subject": c["subject"], "is_bot": bool(is_bot(name, "")), "files": files,
-                "additions": sum(f["additions"] for f in files), "deletions": sum(f["deletions"] for f in files),
-            }, ensure_ascii=False) + "\n")
+                "subject": c["subject"], "message": c["desc"], "is_bot": bool(is_bot(name, "")),
+            }
+            changed = [{"path": p["path"], "action": ACTIONS.get(p["action"], p["action"])} for p in c["paths"] if p["kind"] != "dir"]
+            record.update(files_changed=len(changed), changed_files=changed)
+            if details:
+                record.update(files=files, additions=sum(f["additions"] for f in files),
+                              deletions=sum(f["deletions"] for f in files))
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
             count += 1
 
     meta = {
         "total_commits": len(changes),
-        "detail_commits_exported": min(len(changes), max_commits) if capped else len(changes),
+        "detail_commits_exported": 0 if not details else min(len(changes), max_commits) if capped else len(changes),
         "capped": capped, "detail_limit": max_commits or None, "revisions_diff_failed": failed,
         "note": (
             "Line counts come from `svn diff -c N` (added/deleted files included). A revision that copies a "
@@ -389,6 +422,14 @@ def is_layout_copy(rev: dict[str, Any]) -> bool:
     )
 
 
+def merge_paths(rev: dict[str, Any]) -> list[str]:
+    """Paths where this revision can have changed ``svn:mergeinfo``, folders first, highest first.
+
+    A directory is only listed as modified when a property of it changed."""
+    found = [p for p in rev["paths"] if p["action"] in ("M", "R") and (p["kind"] == "dir" or p["prop_mods"])]
+    return [p["path"] for p in sorted(found, key=lambda p: (p["kind"] != "dir", p["path"].count("/"), p["path"]))]
+
+
 def resolve_scopes(conn: SvnConn, url: str, info: dict[str, str]) -> tuple[str, str]:
     """``(history URL, tree URL)``: history is read from the project root (all branches), LoC from one branch.
 
@@ -426,7 +467,22 @@ def checkout_head(conn: SvnConn, url: str, dest: Path, log: logging.Logger, rev:
     shutil.rmtree(dest, ignore_errors=True)
     log.info("svn %s: downloading r%s into %s (large repositories take a while; use a local working copy to skip it)",
              url, rev, dest)
-    run_svn(conn, "checkout", "-q", "--ignore-externals", at_revision(url, rev), str(dest), timeout=timeout)
+    have = idle = 0
+    while True:
+        try:
+            run_svn(conn, "checkout", "-q", "--ignore-externals", at_revision(url, rev), str(dest), timeout=timeout)
+            break
+        except SvnDropped:
+            # Some public servers cut long downloads. The same checkout again continues with the missing files.
+            now = sum(len(names) for _, _, names in os.walk(dest))  # .svn included: files arrive there first
+            idle = 0 if now > have else idle + 1
+            if idle >= DROPPED_TRIES:
+                raise
+            have = max(have, now)
+            log.info("svn %s: the server ended the download early; continuing where it stopped", url)
+            time.sleep(RETRY_PAUSE * (idle + 1))
+            if (dest / ".svn").is_dir():
+                run_svn(conn, "cleanup", str(dest), timeout=600)
     log.info("downloaded %s files of %s", tree_stats(dest)[0], url)
 
 

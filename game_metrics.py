@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-RULES_VERSION = "game-1.6"
+RULES_VERSION = "game-1.7"
 
 THIRD_PARTY = "third_party"
 GENERATED = "generated"
@@ -121,6 +121,32 @@ _LIBRARY_FILE = re.compile(
     r"|cjson\.[ch]|pugixml\.[ch]pp|pugiconfig\.hpp|xxhash\.[ch]|catch\.hpp|doctest\.h|miniaudio\.h|glad\.[ch]"
     r"|imgui\.(?:h|cpp)|imgui_(?:demo|draw|tables|widgets|internal|impl_\w+)\.(?:h|cpp)|jquery(?:-ui)?(?:[-.]\d[\w.]*)?\.js"
     r"|minijson\.cs|simplejson\.cs)$")
+# Names that a library's file and a game's own file can share ("md5.h" is also a 3D model format). The name counts only
+# when the comments at the top of the file say it is that library.
+_CONFIRMED_FILES = [(re.compile(r"(?:^|/)(?:" + name + r")$"), re.compile(proof, re.I)) for name, proof in (
+    (r"png(?:conf|libconf|priv|struct|info)?\.h|png\w*\.c", r"libpng version|PNG reference library|libpng licen[sc]e"),
+    (r"jpeglib\.h|jconfig\.h|jmorecfg\.h|jerror\.h", r"Independent JPEG Group"),
+    (r"zlib\.h|zconf\.h", r"'zlib' general purpose compression|zlib\.h --|zconf\.h --"),
+    (r"bzlib\.h", r"bzip2/libbzip2"),
+    (r"(?:sdl_opengl\w*_)?(?:gl|gl2|gl3|gl31|glx?|wgl|egl|gl2|gl3)(?:ext|platform)?\.h",
+     r"Khronos Group|SGI Free Software (?:B License|License B)|Silicon Graphics"),
+    (r"sdl\.h|sdl_\w+\.h", r"Simple DirectMedia Layer"),
+    (r"glew\.[ch]|wglew\.h|glxew\.h", r"OpenGL Extension Wrangler"),
+    (r"getopt(?:_long|1|_int)?\.[ch]", r"implementation of getopt|getopt for GNU|declarations for getopt|NetBSD Foundation"),
+    (r"nestegg\.[ch]", r"Mozilla Foundation"),
+    (r"halloc\.[ch]", r"swapped\.cc/halloc|Alex Pankratov"),
+    (r"unzip\.[ch]|zip\.[ch]|ioapi\.[ch]|crypt\.h", r"Gilles Vollant|MiniZip"),
+    (r"md5\w*\.[ch](?:pp)?", r"RSA Data Security|Peter Deutsch|Colin Plumb|Alexander Peslyak|Solar Designer"),
+    (r"sha1\.[ch](?:pp)?", r"Steve Reid|Paul E\. Jones"),
+    (r"uthash\.h|utlist\.h|utarray\.h|utstring\.h", r"Troy D\. Hanson"),
+    (r"dirent\.h", r"Toni R[o\u00f6]nkk[o\u00f6]"),
+    (r"stdint\.h|inttypes\.h", r"Alexander Chemeris"),
+    (r"d?l?malloc\.[ch]", r"Doug Lea"),
+    (r"strnatcmp\.[ch]", r"Martin Pool"),
+    (r"mt19937\w*\.[ch](?:pp)?|mersenne\w*\.(?:h|c|cpp)", r"Makoto Matsumoto"),
+)]
+# Scaling filters that most emulators and 2D games copied from each other, often with the header replaced.
+_OFTEN_COPIED = re.compile(r"(?:^|/)(?:hq[234]x\w*|2xsai\w*)\.\w+$")
 # Game providers. Generic words (Mirror, Spine, Bolt, Photon ...) are in AMBIGUOUS_DIRS instead: a game can easily have
 # its own folder with that name.
 KNOWN_PACKAGE_DIRS = {
@@ -198,6 +224,7 @@ KNOWN_PACKAGE_DIRS = {
 }
 # "SDL2-2.0.14", "zlib_1.2.11": the same library with its version in the folder name.
 _FOLDER_VERSION = re.compile(r"[-_. ]v?\d+(?:\.\d+)+[a-z]?$")
+_FOLDER_DIGITS = re.compile(r"(?<=[a-z]{3})\d{1,4}$")  # "libpng15", "zlib123": needs more proof than the name
 # Namespaces that only the provider's own source declares; found wherever the files were moved to. Teams write their own
 # PlayMaker actions in HutongGames.PlayMaker.Actions, so that one is left out.
 _PROVIDER_NAMESPACE = re.compile(
@@ -214,10 +241,15 @@ _PROVIDER_COPYRIGHT = re.compile(
     # authors of widely copied libraries: zlib, JPEG, SDL, Lua, Ogg/Vorbis, curl, Box2D, Bullet, RapidJSON
     r"|Jean-loup Gailly|Mark Adler|Thomas G\. Lane|Sam Lantinga|Lua\.org|Xiph\.Org|Daniel Stenberg|Erin Catto"
     r"|Erwin Coumans|Milo Yip|Silicon Graphics|Info-ZIP|Gilles Vollant|Sun Microsystems|Free Software Foundation"
+    # libpng and WebM's nestegg
+    r"|Glenn Randers-Pehrson|Guy Eric Schalnat|Mozilla Foundation"
     r"|Stefan Gustavson|Stephan M\. Bernsee|Michael Kremmel|GameSpy Industries|Andrei Alexandrescu)\b"
     r"|copyright notice in lua\.h|by the Xiph\.Org Foundation", re.I)
 # Apple library bundles, Photon's products in its own folder, and where Unity's package manager unpacks a package's samples: Assets/Samples/<name>/<version>/.
 _BUNDLED = re.compile(r"\.(?:xc)?framework/|(?:^|/)assets/samples/[^/]+/\d+\.\d+[^/]*/|(?:^|/)photon/(?:fusion|quantum|photon)[^/]*/")
+# "Copyright (C) 1994, 1995,\n# 1996  Free Software Foundation": the years push the name far away or onto the next line.
+_YEARS_WRAPPED = re.compile(r"((?:19|20)\d\d)[ \t]*,?[ \t]*\n[ \t*#;/]*(?:dnl[ \t]+)?(?=(?:19|20)\d\d\b|Free Software Foundation)")
+_YEAR_LIST = re.compile(r"(?:\b(?:19|20)\d\d\b[ \t,\-\u2013]*)+")
 _NAMESPACE = re.compile(r"^[ \t]*namespace[ \t]+([A-Za-z_]\w*)", re.M)
 OWN_NAMESPACE_SHARE = 0.30  # a namespace on this share of the team's C# lines is the team's
 NAME_RULES = {"known package folder", "general library folder", "general library file"}
@@ -226,7 +258,8 @@ MAIN_FOLDER_SHARE = 0.50  # a licensed folder with this much of the project's co
 _HOLDER = re.compile(r"copyright(?:text)?[ \t:]*(?:(?:\(c\)|\u00a9)[ \t]*)?((?:[\d,\-\u2013 \t]|present|by\b)*[^\W\d_][^\n]*)", re.I)
 _LICENCE_FILE = re.compile(r"(?:un)?licen[sc]e|copying|copyright", re.I)
 # Rules that say who published the code, not who wrote it: the team's own copyright line overrules them.
-LICENCE_RULES = {"asset provider's copyright line", "open-source licence file", "outside Unity package"}
+LICENCE_RULES = {"asset provider's copyright line", "open-source licence file", "outside Unity package",
+                 "library file confirmed by its header"}
 TEAM_HOLDER_SHARE = 0.10  # a copyright holder named on this share of the team's lines is the team
 OWN_LICENCE_SHARE = 0.30  # above this share of the remaining lines, the licence is the project's own
 _OPEN_LICENCE_TEXT = re.compile(
@@ -235,7 +268,13 @@ _OPEN_LICENCE_TEXT = re.compile(
     r"|(?P<bsd>redistribution and use in source and binary forms)"
     r"|(?P<apache>licensed under the apache license)"
     r"|(?P<boost>distributed under the boost software license)"
-    r"|(?P<mpl>subject to the terms of the mozilla public license)", re.I)
+    r"|(?P<mpl>subject to the terms of the mozilla public license)"
+    r"|(?P<isc>permission to use, copy, modify, and(?:/or)? distribute this software for any purpose with or without fee"
+    r"|(?:made available|released|licensed|distributed) under an? ISC(?:-style)? licen[sc]e)"
+    r"|(?P<sgi>licensed under the sgi free software (?:b license|license b))"
+    r"|(?P<bsd2>(?:released|licensed|distributed) under (?:the )?(?:terms of (?:the )?)?BSD licen[sc]e)"
+    r"|(?P<png>released under the libpng license)"
+    r"|(?P<mame>\blicense:[\w.+-]+ copyright-holders:)", re.I)  # the two lines every MAME file starts with
 AMBIGUOUS_DIRS = {
     "plugins", "sdk", "sdks", "lib", "libs", "library", "libraries", "packages", "mirror", "spine", "bolt", "photon",
     "obi", "lua", "standard assets", "samples", "imported",
@@ -282,6 +321,19 @@ _GENERATED_HEADER = re.compile(
 _DO_NOT_EDIT = re.compile(r"\bDO NOT (?:EDIT|MODIFY)\b")  # upper case on purpose: prose uses lower case
 # What Unity's Shader Graph writes into the shader code it exports.
 _SHADER_EXPORT = re.compile(r"\"ShaderGraphShader\"\s*=\s*\"true\"|^\s*// GraphKeywords:|^\s*// Graph Functions\s*$", re.M)
+# The tool must sign the file itself: a comment line that starts with the statement and names a known tool. Looser
+# wording is in handwritten files too ("Created by Julian Mayer", "list generated by menu").
+_BUILD_TOOLS = r"(?:automake|aclocal|autoheader|autom4te|(?:GNU )?Autoconf|configure|libtool|(?:GNU )?Bison|(?:GNU )?flex|gperf|re2c|ragel|swig|protoc|premake\d?|cmake|cython|glade|fluid|wxFormBuilder|wxGlade|glad|gSOAP|ANTLR)"
+_TOOL_SIGNED = re.compile(
+    r"^[ \t/*#;]*(?:dnl[ \t]+)?(?:[\w./-]+[ \t]+)?(?:generated|created)(?: automatically)?(?: from [\w./-]+)? (?:by|with|using) "
+    + _BUILD_TOOLS + r"\b"
+    r"|^[ \t/*#;]*(?:A Bison parser, made (?:by|from)|A lexical scanner generated by flex|(?:ANSI-C|C\+\+|C|KR-C) code produced by gperf)",
+    re.I | re.M)
+# Files the GNU build tools copy into a project. Only next to a configure.ac, and only with the tools' own header.
+_BUILD_HELPER = re.compile(
+    r"(?:^|/)(?:configure|aclocal\.m4|missing|mkinstalldirs|install-sh|depcomp|compile|ylwrap|py-compile|test-driver"
+    r"|config\.(?:guess|sub|rpath)|ltmain\.sh|libtool)$|(?:^|/)m4/[^/]+\.m4$")
+_BUILD_HELPER_HEADER = re.compile(r"Free Software Foundation|^scriptversion=|Generated by GNU Autoconf", re.I | re.M)
 _HEADER_BYTES = 2048
 MINIFIED_LINE_BYTES = 255
 MINIFIED_MIN_BYTES = 5_000
@@ -498,6 +550,7 @@ class Rules:
         self.ai_header = ai_header
         self._plugin_cache: dict[str, str] = {}
         self._library_cache: dict[str, bool] = {}
+        self._autotools_cache: dict[str, bool] = {}
         self._engine_dirs = {
             ((d.lower() + "/") if d else "") + out + "/"
             for engine, d in projects for out in ENGINE_OUTPUT_DIRS.get(engine, ())
@@ -524,6 +577,9 @@ class Rules:
                     return "known package folder"
             elif name in GENERAL_LIBRARY_DIRS and self._library_folder(rel, i, name != d):
                 return "general library folder"
+            elif (name := _FOLDER_DIGITS.sub("", d)) != d and name in KNOWN_PACKAGE_DIRS | GENERAL_LIBRARY_DIRS:
+                if self._library_folder(rel, i, False):
+                    return "known package folder"
         if _BUNDLED.search(low):
             return "bundled library or package sample"
         if _LIBRARY_FILE.search(low):
@@ -538,12 +594,38 @@ class Rules:
             return "package-manager folder"
         if any(low.startswith(r) for r in self.license_roots):
             return "open-source licence file"
+        if self.build_tool(rel):
+            return ""  # the build tools' copyright line is in every file they write; see generated()
         text = self._start_of(rel)
-        if _PROVIDER_COPYRIGHT.search(header_comments(text)):
+        top = header_comments(text)
+        if _PROVIDER_COPYRIGHT.search(_YEAR_LIST.sub(" ", _YEARS_WRAPPED.sub(r"\1, ", top))):
             return "asset provider's copyright line"
+        if any(name.search(low) and proof.search(top) for name, proof in _CONFIRMED_FILES):
+            return "library file confirmed by its header"
         if rel.endswith(".cs") and _PROVIDER_NAMESPACE.search(text):
             return "asset provider's namespace"
         return ""
+
+    def build_tool(self, rel: str) -> str:
+        """Files that a parser generator or the GNU build tools wrote or copied in."""
+        text = self._start_of(rel)
+        if _TOOL_SIGNED.search("\n".join(text.splitlines()[:15])):
+            return "signed by a build tool"
+        if _BUILD_HELPER.search(rel.lower()) and self._autotools(rel) \
+                and _BUILD_HELPER_HEADER.search("\n".join(text.splitlines()[:HEADER_LINES])):
+            return "build tool helper file"
+        return ""
+
+    def _autotools(self, rel: str) -> bool:
+        """Is there a configure.ac in the file's folder or above it?"""
+        parts = rel.split("/")[:-1]
+        for i in range(len(parts), -1, -1):
+            folder = "/".join(parts[:i])
+            if folder not in self._autotools_cache:
+                self._autotools_cache[folder] = any((self.tree / folder / n).is_file() for n in ("configure.ac", "configure.in"))
+            if self._autotools_cache[folder]:
+                return True
+        return False
 
     def namespace(self, rel: str) -> str:
         """First part of the C# namespace a file declares: ``Studio`` for ``Studio.Game.UI``."""
@@ -661,6 +743,8 @@ class Rules:
             return "engine build output"
         if GENERATED_NAME.search(low):
             return "generated file name"
+        if why := self.build_tool(rel):
+            return why
         path = self.tree / rel
         head = _head(path)
         enc = utf16_encoding(head)
@@ -688,8 +772,12 @@ class Rules:
         return len(data) / (data.count(b"\n") + 1) > MINIFIED_LINE_BYTES
 
     def review(self, rel: str) -> str:
+        """Why a handwritten file deserves a look; it stays handwritten."""
+        low = rel.lower()
+        if _OFTEN_COPIED.search(low):
+            return "often copied scaling filter"
         names = AMBIGUOUS_DIRS | KNOWN_PACKAGE_DIRS | GENERAL_LIBRARY_DIRS
-        return next((d for d in rel.lower().split("/")[:-1] if d in names), "")
+        return next((d for d in low.split("/")[:-1] if d in names), "")
 
 
 def classify(
@@ -803,7 +891,11 @@ def _apply_licence_headers(tree: Tree, rules: Rules) -> None:
     Each licence is judged alone, so a library is still found in a project that marks its own files with another one."""
     team = _team_holders(tree, rules)
     for f in tree.files:
-        if f.rule in LICENCE_RULES and team & rules.holders(f.path):
+        if f.rule not in LICENCE_RULES | NAME_RULES:
+            continue
+        holders = rules.holders(f.path)
+        # In a folder with a library's name the team must be the only owner: teams also sign libraries they patched.
+        if team & holders if f.rule in LICENCE_RULES else holders and holders <= team:
             f.review = f.rule
             why = rules.generated(f.path)
             f.bucket, f.rule = (GENERATED, why) if why else (HANDWRITTEN, "the team's copyright line")

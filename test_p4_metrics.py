@@ -10,6 +10,7 @@ import csv
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -23,7 +24,10 @@ import game_metrics
 import game_profiler as gp
 import game_sources
 import p4_metrics as p4
+from progress import Steps
 
+# Line counts of every commit: 0 now means none (only the log is read).
+ALL_COMMITS = 1_000_000
 HAVE_P4 = shutil.which("p4") is not None and shutil.which("p4d") is not None
 HAVE_SCC = shutil.which("scc") is not None
 PASSWORD = "S3cretPass!9"
@@ -492,7 +496,7 @@ KART_TREE = {"Source/Kart.cpp", "Source/Track.cpp", "Source/Ui/Menu.cpp", "Plugi
 
 def run_cli(out: Path, *args: str, password: str = READER_PASSWORD, env: dict[str, str] | None = None
             ) -> subprocess.CompletedProcess:
-    env = {**os.environ, "P4_PASSWORD": password, "EXTRACT_COMMIT_DETAIL_LIMIT": "0", **(env or {})}
+    env = {**os.environ, "P4_PASSWORD": password, "EXTRACT_COMMIT_DETAIL_LIMIT": str(ALL_COMMITS), **(env or {})}
     env.pop("P4PASSWD", None)
     return subprocess.run([sys.executable, str(Path(gp.__file__)), "--output-dir", str(out), *args],
                           capture_output=True, text=True, env=env, timeout=600)
@@ -752,7 +756,7 @@ class ClassicDepotTests(unittest.TestCase):
         log = gp.setup_logger(out / "log.txt")
         source = game_sources.read_p4(
             self.conn, {"path": "//depot/Game/Main/...", **info}, out / "tree", out / "commits.jsonl",
-            is_bot=gp.is_bot_author, max_commits=0, timeout=600, log=log, write_json=gp.write_json,
+            is_bot=gp.is_bot_author, max_commits=ALL_COMMITS, steps=Steps(log, "test"), timeout=600, log=log, write_json=gp.write_json,
         )
         return source, out
 
@@ -991,7 +995,7 @@ class CommitAfterPinTests(unittest.TestCase):
                     log = gp.setup_logger(Path(d) / "log.txt")
                     source = game_sources.read_p4(
                         conn, {"path": "//depot/Game/Main"}, Path(d) / "tree", Path(d) / "commits.jsonl",
-                        is_bot=gp.is_bot_author, max_commits=0, timeout=600, log=log, write_json=gp.write_json)
+                        is_bot=gp.is_bot_author, max_commits=ALL_COMMITS, steps=Steps(log, "test"), timeout=600, log=log, write_json=gp.write_json)
                 finally:
                     p4.resolve_view = real
                 self.assertEqual(made, [10])
@@ -1088,7 +1092,7 @@ class StreamTests(unittest.TestCase):
             log = gp.setup_logger(Path(d) / "log.txt")
             source = game_sources.read_p4(
                 self.conn, {"path": "//GameS/main"}, Path(d) / "tree", Path(d) / "commits.jsonl",
-                is_bot=gp.is_bot_author, max_commits=0, timeout=600, log=log, write_json=gp.write_json)
+                is_bot=gp.is_bot_author, max_commits=ALL_COMMITS, steps=Steps(log, "test"), timeout=600, log=log, write_json=gp.write_json)
             n = self.n
             self.assertEqual([c["change"] for c in source.commits], [n["score"], n["populate"], n["game"]])
             self.assertEqual(source.last_change["Lib/mathlib.c"],
@@ -1115,6 +1119,26 @@ class EndToEndTests(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.srv.stop()
         cls._tmp.cleanup()
+
+    def test_default_run_steps_merges_and_no_line_counts(self) -> None:
+        out = self.root / "default"
+        proc = run_cli(out, *self.base, "--p4-path", "//depot/Game/Main", env={"EXTRACT_COMMIT_DETAIL_LIMIT": "0"})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        run, rows = result(out)
+        self.assertEqual({k: rows[0][k] for k in EXPECTED_ROW}, EXPECTED_ROW)  # the same numbers
+        self.assertEqual((rows[0][gp.MERGE_COLUMN], rows[0][gp.REVIEW_COLUMN]), ("3", ""))
+        log = (run / "logs" / "extract.log").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"step (\d)/6 ([^:\n]+): finished", log), [
+            ("1", "Connecting and reading the commit log"), ("2", "Saving commit messages and finding merges"),
+            ("3", "Listing the project's files"), ("4", "Downloading the files"),
+            ("5", "Counting and sorting the lines of code"), ("6", "Checking who wrote the code, and signs of AI")])
+        records = [json.loads(x) for x in next((run / "projects").iterdir()).joinpath("commits.jsonl").read_text(
+            encoding="utf-8").splitlines()]
+        self.assertFalse(any("files" in r or "additions" in r for r in records))  # no line counts
+        self.assertTrue(all(r["files_changed"] == len(r["changed_files"]) for r in records))
+        self.assertTrue(all(r["message"] for r in records))
+        self.assertFalse(any(name.endswith("commits_detail_meta.json") for name in map(str, run.rglob("*"))))
+        self.assertEqual([c for c in self.srv.clients() if "lh2-profiler" in c], [])
 
     def test_summary_has_the_known_answers(self) -> None:
         self.assertEqual(self.proc.returncode, 0, self.proc.stdout + self.proc.stderr)
@@ -1287,7 +1311,7 @@ class CaseInsensitiveServerTests(unittest.TestCase):
         log = gp.setup_logger(out / "log.txt")
         source = game_sources.read_p4(
             self.conn, {"path": "//depot/KART/main", **info}, out / "tree", out / "commits.jsonl",
-            is_bot=gp.is_bot_author, max_commits=0, timeout=600, log=log, write_json=gp.write_json)
+            is_bot=gp.is_bot_author, max_commits=ALL_COMMITS, steps=Steps(log, "test"), timeout=600, log=log, write_json=gp.write_json)
         return source, out
 
     def test_every_file_is_kept_and_each_folder_has_one_spelling(self) -> None:
@@ -1317,9 +1341,10 @@ class CaseInsensitiveServerTests(unittest.TestCase):
         with self.assertRaisesRegex(p4.P4Error, r"//depot/KART/main/\.\.\. has 5 files at change 6, but none of them "
                                     r"could be placed in the measured tree \(0 excluded by the stream view, 5 matching "
                                     r"no line of the view\)"):
+            log = gp.setup_logger(self.root / "l.txt")
             game_sources.read_p4(conn, {"path": "//depot/KART/main"}, self.root / "t", self.root / "c.jsonl",
-                                 is_bot=gp.is_bot_author, max_commits=0, timeout=600,
-                                 log=gp.setup_logger(self.root / "l.txt"), write_json=gp.write_json)
+                                 is_bot=gp.is_bot_author, max_commits=ALL_COMMITS, steps=Steps(log, "test"), timeout=600,
+                                 log=log, write_json=gp.write_json)
 
     def test_summary_has_the_known_answers(self) -> None:
         out = self.root / "cli"

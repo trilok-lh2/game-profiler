@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -24,7 +25,10 @@ import hg_metrics as hgm
 from test_p4_metrics import (DOTWEEN, ENEMY_V1, ENEMY_V2, ENEMY_V3, EXPECTED_ROW, EXPECTED_UNITY_RULES,
                              EXPECTED_UNREAL_RULES, GENERATED, GRIDMAP, MARKER, MINIJSON, NEW_FEATURE, PLAYER_V1,
                              PLAYER_V2, SCENE, UNREAL_BINARIES, UNREAL_FILES, result, snapshot)
+from progress import Steps
 
+# Line counts of every commit: 0 now means none (only the log is read).
+ALL_COMMITS = 1_000_000
 HAVE_HG = hgm.hg_available()
 HAVE_SCC = shutil.which("scc") is not None
 ALICE, BOB_WORK, BOB_HOME = "Alice <alice@studio.example>", "Bob <bob@studio.example>", "Bob <bob@home.example>"
@@ -169,13 +173,13 @@ EXPECTED_UNREAL_ROW = {
 
 
 def run_cli(out: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
-    env = {**os.environ, "EXTRACT_COMMIT_DETAIL_LIMIT": "0", **(env or {})}
+    env = {**os.environ, "EXTRACT_COMMIT_DETAIL_LIMIT": str(ALL_COMMITS), **(env or {})}
     return subprocess.run([sys.executable, str(Path(gp.__file__)), "--output-dir", str(out), *args],
                           capture_output=True, text=True, env=env, timeout=600)
 
 
 def start_cli(out: Path, *args: str) -> subprocess.Popen:
-    env = {**os.environ, "EXTRACT_COMMIT_DETAIL_LIMIT": "0"}
+    env = {**os.environ, "EXTRACT_COMMIT_DETAIL_LIMIT": str(ALL_COMMITS)}
     return subprocess.Popen([sys.executable, str(Path(gp.__file__)), "--output-dir", str(out), *args],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
 
@@ -193,7 +197,7 @@ def links_below(folder: Path) -> list[str]:
 def read(repo: Path, work: Path, **info: object) -> game_sources.GameSource:
     log = logging.getLogger("test-hg")
     return game_sources.read_hg({"repo": str(repo), **info}, work / "tree", work / "p" / "commits.jsonl",
-                                is_bot=gp.is_bot_author, max_commits=0, timeout=600, log=log, write_json=gp.write_json)
+                                is_bot=gp.is_bot_author, max_commits=ALL_COMMITS, steps=Steps(log, "test"), timeout=600, log=log, write_json=gp.write_json)
 
 
 def record(work: Path) -> dict:
@@ -400,6 +404,33 @@ class UnityEndToEndTests(unittest.TestCase):
                      ["--hg-repo", str(self.repo), "--hg-heads", "abc"]):
             proc = run_cli(self.root / "refused", *args)
             self.assertNotEqual(proc.returncode, 0, args)
+
+
+@unittest.skipUnless(HAVE_HG and HAVE_SCC, "Mercurial (requirements-hg.txt) or scc not installed")
+class DefaultRunTests(unittest.TestCase):
+    """The default run: no line counts per commit (EXTRACT_COMMIT_DETAIL_LIMIT 0), the six steps in the log."""
+
+    def test_steps_merges_and_no_line_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d) / "unity-game"
+            build_unity_repo(repo)
+            proc = run_cli(Path(d) / "out", "--hg-repo", str(repo), env={"EXTRACT_COMMIT_DETAIL_LIMIT": "0"})
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            run, rows = result(Path(d) / "out")
+            self.assertEqual({k: rows[0][k] for k in EXPECTED_UNITY_ROW}, EXPECTED_UNITY_ROW)  # the same numbers
+            self.assertEqual((rows[0][gp.MERGE_COLUMN], rows[0][gp.REVIEW_COLUMN]), ("1", ""))  # r5 merges dev
+            log = (run / "logs" / "extract.log").read_text(encoding="utf-8")
+            self.assertEqual(re.findall(r"step (\d)/6 ([^:\n]+): finished", log), [
+                ("1", "Connecting and reading the commit log"), ("2", "Saving commit messages and finding merges"),
+                ("3", "Listing the project's files"), ("4", "Exporting the files from the repository"),
+                ("5", "Counting and sorting the lines of code"), ("6", "Checking who wrote the code, and signs of AI")])
+            records = {r["sha"]: r for r in map(json.loads, next((run / "projects").iterdir()).joinpath(
+                "commits.jsonl").read_text(encoding="utf-8").splitlines())}
+            self.assertEqual(sorted(map(int, records)), list(range(10)))
+            self.assertFalse(any("files" in r or "additions" in r for r in records.values()))  # no line counts
+            self.assertEqual(records["2"]["changed_files"], [{"path": "Assets/Scripts/Player.cs", "action": "modified"}])
+            self.assertEqual((records["1"]["files_changed"], records["1"]["changed_files"][0]["action"]), (1, "added"))
+            self.assertEqual(records["5"]["message"], "merge dev")
 
 
 @unittest.skipUnless(HAVE_HG and HAVE_SCC, "Mercurial (requirements-hg.txt) or scc not installed")

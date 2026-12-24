@@ -29,6 +29,7 @@ import hg_metrics
 import p4_metrics
 import plastic_metrics
 import svn_metrics
+from progress import Steps
 
 _OUTSIDE = "\0outside/"  # a history path that is not in the measured tree; never equal to a real path
 
@@ -52,6 +53,17 @@ class GameSource:
     imports: dict[str, str] = field(default_factory=dict)  # Perforce stream imports: tree folder -> depot path
     finish: Callable[[], list[str]] = lambda: []  # checks once the numbers are made: more warnings; may raise
     cleanup: Callable[[], None] = lambda: None  # removes what the reader made besides the tree (Mercurial's view)
+    reviews: int | None = None  # Plastic code reviews; None where there are none to count (Subversion, Perforce,
+    # Mercurial) or they are unreadable
+
+
+def _downloaded(tree: Path, total: int) -> Callable[[], str]:
+    """Status of a download: files on disk now, of the number the server listed (0 = unknown)."""
+    def status() -> str:
+        files, size = svn_metrics.tree_stats(tree)
+        of = f" of {total:,}" if total >= files else ""
+        return f"{files:,}{of} files, {size / 1_048_576:,.1f} MB"
+    return status
 
 
 def _attach_files(commits: list[dict[str, Any]], churn_path: Path) -> None:
@@ -60,7 +72,7 @@ def _attach_files(commits: list[dict[str, Any]], churn_path: Path) -> None:
     with churn_path.open(encoding="utf-8") as fh:
         for line in fh:
             row = json.loads(line)
-            files[int(row["sha"])] = [f["path"].lstrip("/") for f in row["files"]]
+            files[int(row["sha"])] = [f["path"].lstrip("/") for f in row.get("files") or row.get("changed_files") or []]
     for c in commits:
         c.setdefault("files", files.get(c["change"], []))
 
@@ -97,7 +109,7 @@ def tree_path_mapper(below: str) -> Callable[[str], str]:
 
 def read_svn(
     conn: svn_metrics.SvnConn, info: dict[str, Any], scratch: Path, churn_path: Path, *,
-    is_bot: Callable[[str, str], bool], max_commits: int, timeout: int, log: logging.Logger,
+    is_bot: Callable[[str, str], bool], max_commits: int, timeout: int, log: logging.Logger, steps: Steps,
     write_json: Callable[[Path, Any], None],
 ) -> GameSource:
     url = str(info.get("url") or "")
@@ -126,7 +138,7 @@ def read_svn(
                                 f"everything is measured as of r{rev}")
     pin = str(rev)
 
-    log.info("svn %s: reading history of %s at r%s", tree_url, history_url, pin)
+    log.info("svn %s: reading the history of %s at r%s", tree_url, history_url, pin)
     # /branches and /tags next to a trunk make every branch part of the project's history.
     history_info = {**server, "relative": "^/" + project}
     changes = list(svn_metrics.iter_revisions(conn, history_url, history_info, timeout=timeout, rev=pin))
@@ -134,19 +146,24 @@ def read_svn(
     if below and svn_metrics.below_branch(below):
         # Only part of a branch is measured, e.g. trunk/GameA: other projects' commits are not this project's.
         changes = [c for c in changes if any(not to_tree_path(p["path"]).startswith(_OUTSIDE) for p in c["paths"])]
+    steps.start(2, f"Reading the lines changed in the newest {max_commits:,} commits" if max_commits > 0
+                else "Saving commit messages and finding merges")
     _, merges = svn_metrics.export_commits_jsonl(
         conn, history_url, churn_path, changes=changes, is_bot=is_bot, max_commits=max_commits, timeout=timeout,
-        log=log, write_json=write_json, rev=pin,
+        log=log, write_json=write_json, rev=pin, details=max_commits > 0, tick=steps.tick,
     )
     commits = [{**{k: c[k] for k in ("change", "user", "date", "desc")},
                 "files": [p["path"] for p in c["paths"] if p["kind"] != "dir" and p["action"] != "D"]} for c in changes]
 
+    steps.start(3, "Listing the project's files")
     last_change = svn_metrics.list_versioned(conn, tree_url, pin)
     versioned = set(last_change)
     if local:
+        steps.start(4, "Checking the local working copy")
         _check_local(tree, versioned, warnings)
     else:
         tree = scratch
+        steps.start(4, "Downloading the files", _downloaded(tree, len(versioned)))
         svn_metrics.checkout_head(conn, tree_url, tree, log, pin)
     found_externals = svn_metrics.externals(conn, tree_url, pin, root, copy=tree)
     ignore_text = svn_metrics.ignore_patterns(conn, tree_url, pin, copy=tree)
@@ -195,7 +212,7 @@ def read_svn(
 
     return GameSource(
         tree=tree, scratch=not local, tree_source="local working copy" if local else "exported revision",
-        branch=tree_info["relative"], revision=rev, commits=commits, merges=len(merges), last_change=last_change,
+        branch=tree_info["relative"], revision=rev, commits=commits, merges=sum(m["kind"] == "merge" for m in merges), last_change=last_change,
         blame=blame, to_tree_path=to_tree_path, versioned=versioned if local else None, external_dirs=external_dirs,
         ignore_text=ignore_text, warnings=warnings,
     )
@@ -203,7 +220,7 @@ def read_svn(
 
 def read_plastic(
     conn: plastic_metrics.PlasticConn, info: dict[str, Any], scratch: Path, churn_path: Path, *,
-    is_bot: Callable[[str, str], bool], max_commits: int, timeout: int, log: logging.Logger,
+    is_bot: Callable[[str, str], bool], max_commits: int, timeout: int, log: logging.Logger, steps: Steps,
     write_json: Callable[[Path, Any], None],
 ) -> GameSource:
     repo = str(info.get("repo") or "")
@@ -216,13 +233,27 @@ def read_plastic(
     if not on_main:
         raise plastic_metrics.PlasticError(f"{repo} has no changesets on its main branch {branch}")
     head = max(on_main)
+    steps.start(2, f"Reading the lines changed in the newest {max_commits:,} commits" if max_commits > 0
+                else "Saving commit messages and finding merges")
+    changed: dict[int, list[dict[str, str]]] = {}
+    try:
+        changed = plastic_metrics.changed_files(conn, repo, changes, timeout=timeout, tick=steps.tick)
+    except (plastic_metrics.PlasticError, subprocess.TimeoutExpired):
+        warnings.append("the files each commit changed could not be read, so commits.jsonl lacks them")
     _, merges = plastic_metrics.export_commits_jsonl(
         conn, repo, churn_path, changes=changes, merges=plastic_metrics.merge_destinations(conn, repo), is_bot=is_bot,
-        max_commits=max_commits, timeout=timeout, log=log, write_json=write_json,
+        max_commits=max_commits, timeout=timeout, log=log, write_json=write_json, details=max_commits > 0,
+        tick=steps.tick, changed=changed,
     )
     commits = [{k: c[k] for k in ("change", "user", "date", "desc")} for c in changes]
+    reviews: int | None = None
+    try:
+        reviews = plastic_metrics.review_count(conn, repo)
+    except (plastic_metrics.PlasticError, subprocess.TimeoutExpired):
+        warnings.append("the server's code reviews could not be read, so their count is left empty")
     _attach_files(commits, churn_path)
 
+    steps.start(3, "Listing the project's files")
     listed = True
     try:
         last_change = plastic_metrics.list_versioned(conn, repo, head)
@@ -231,11 +262,13 @@ def read_plastic(
     if not last_change:
         listed = False
         last_change = _last_change_from_history(commits, lambda p: p)
-        warnings.append("the server's file list could not be read; last changes come from the commit history")
+        warnings.append("the server's file list could not be read; " + (
+            "last changes come from the commit history" if last_change else "when files last changed is only known where blame ran"))
 
     local = bool(info.get("local_root") or info.get("local_dirs"))
     versioned: set[str] | None = None
     if local:
+        steps.start(4, "Checking the local workspace")
         tree = plastic_metrics.resolve_local_tree(repo, info.get("local_root"), info.get("local_dirs"))
         if listed:
             versioned = set(last_change)
@@ -243,11 +276,13 @@ def read_plastic(
         warnings.append("the local workspace is not compared with the server; it must be up to date with the main branch")
     else:
         tree = scratch
+        steps.start(4, "Downloading the files", _downloaded(tree, len(last_change) if listed else 0))
         plastic_metrics.sync_working_tree(conn, repo, tree, log, changeset=head)
     return GameSource(
         tree=tree, scratch=not local, tree_source="local workspace" if local else "downloaded changeset",
         branch=branch, revision=head, commits=commits, merges=len(merges), last_change=last_change,
         blame=lambda path: plastic_metrics.blame(conn, repo, path, head), versioned=versioned, warnings=warnings,
+        reviews=reviews,
     )
 
 
@@ -315,7 +350,7 @@ def p4_needs_content(rel: str, ftype: str) -> bool:
 
 def read_p4(
     conn: p4_metrics.P4Conn, info: dict[str, Any], scratch: Path, churn_path: Path, *,
-    is_bot: Callable[[str, str], bool], max_commits: int, timeout: int, log: logging.Logger,
+    is_bot: Callable[[str, str], bool], max_commits: int, timeout: int, log: logging.Logger, steps: Steps,
     write_json: Callable[[Path, Any], None],
 ) -> GameSource:
     path = str(info.get("path") or "")
@@ -328,38 +363,98 @@ def read_p4(
     p4_metrics.resolve_view(conn, scope, pin)
     log.info("p4 %s: pinned at change %s; lines from %s, commits from %s", path, pin, scope.stream or scope.path,
              scope.label())
-    listing: dict[str, int] = {}
-    at_pin = p4_metrics.list_files(conn, scope, str(pin), report=listing)
     record: dict[str, Any] = {"lines_path": scope.path, "stream": scope.stream, "history_paths": [p + "..." for p in scope.history],
                               "imports": scope.imports()}
 
     local = bool(info.get("local_root") or info.get("local_dirs"))
+    tree = p4_metrics.resolve_local_tree(path, info.get("local_root"), info.get("local_dirs")) if local else scratch
+    workspace = str(info.get("workspace") or "") if local else ""
+    listing: dict[str, int] = {}
+    at_pin: dict[str, p4_metrics.FileRev] | None = None
+    if workspace:
+        # Part of pinning: a workspace exactly at an older changelist is measured at that one.
+        at_pin = p4_metrics.list_files(conn, scope, str(pin), report=listing)
+        have = p4_metrics.list_files(conn, scope, workspace, sizes=False)
+        diff = p4_metrics.compare_revisions(at_pin, have, scope.fold)
+        if any(diff.values()):
+            own = [m.depot for m in scope.mappings if not m.exclude]
+            ws_change = p4_metrics.latest_change(conn, own, at=workspace)
+            behind = None
+            if 0 < ws_change < pin:
+                p4_metrics.resolve_view(conn, scope, ws_change)
+                behind_listing: dict[str, int] = {}
+                behind = p4_metrics.list_files(conn, scope, str(ws_change), report=behind_listing)
+                if any(p4_metrics.compare_revisions(behind, have, scope.fold).values()):
+                    behind = None
+                    p4_metrics.resolve_view(conn, scope, pin)
+            if behind is not None:
+                warnings.append(f"the workspace {workspace} is at change {ws_change}, behind change {pin}; "
+                                f"everything is measured as of change {ws_change}")
+                pin, at_pin, listing = ws_change, behind, behind_listing
+                diff = {}
+            else:
+                warnings.append(f"the workspace {workspace} differs from change {pin}: {diff['other_revision']} files "
+                                f"at another revision, {diff['missing']} missing, {diff['extra']} not in the change")
+        record["workspace_check"] = {"workspace": workspace, **diff}
+
+    log.info("p4 %s: reading the history of %s up to change %s", path, scope.label(), pin)
+    changes = p4_metrics.history_changes(conn, scope, pin, timeout=timeout, log=log)
+    details = max_commits > 0
+    steps.start(2, f"Reading the lines changed in the newest {max_commits:,} commits" if details
+                else "Saving commit messages and finding merges")
+    # File lists and line counts share one time limit; what does not fit is left out with a warning.
+    detail_timeout = p4_metrics.DETAIL_TIMEOUT or timeout
+    started = time.monotonic()
+    files_of, gaps = p4_metrics.describe_files(conn, [c["change"] for c in changes], timeout=detail_timeout, log=log,
+                                               tick=steps.tick)
+    undescribed = [c for ids in gaps.values() for c in ids]
+    limit = f"P4_DETAIL_TIMEOUT, {detail_timeout:g}s"
+    complete = "LoC, the commit count, contributors and the development period are complete"
+
+    def rel_paths(change: int, removed: bool = True) -> list[str]:
+        return [p4_metrics.unescape(f["depot"][len(scope.history_root):]) for f in files_of.get(change, [])
+                if scope.in_history(f["depot"]) and (removed or f["action"] not in p4_metrics.REMOVED_ACTIONS)]
+
+    unknown = set(undescribed)
+    if undescribed:
+        why = ", ".join(f"{len(gaps[k]):,} {text}" for k, text in (
+            ("timed_out", "ran out of time"), ("failed", "failed on the server"),
+            ("no_record", "had no record from the server")) if gaps[k])
+        warnings.append(
+            f"the file lists of {len(undescribed):,} of {len(changes):,} changelists could not be read ({why}; {limit}): "
+            "their files, line counts and merges are missing, so the AI evidence from commits is incomplete"
+            + ("" if scope.inner else f"; {complete}"))
+    if scope.inner:
+        # Only part of a branch is measured: other parts' commits are not this project's. A changelist without a
+        # file list cannot be checked, so it is kept. (Only whether a path is outside counts here, so the tree's
+        # spelling of paths, known once the files are listed, is not needed yet.)
+        changes = [c for c in changes if c["change"] in unknown
+                   or len(files_of.get(c["change"], [])) >= p4_metrics.DESCRIBE_MAX_FILES
+                   or any(not scope.history_to_tree(p).startswith("\0") for p in rel_paths(c["change"]))]
+        if undescribed:
+            warnings.append(
+                f"only part of the branch is measured ({scope.inner.rstrip('/')}), and {len(undescribed):,} changelists "
+                "could not be checked for files in it, so all of them are counted: the commit count may be too high, "
+                "and the contributors and development period may include other parts of the branch; LoC is complete")
+    left = max(0.0, detail_timeout - (time.monotonic() - started))
+    _, merges, gaps = p4_metrics.export_commits_jsonl(
+        conn, scope, churn_path, changes=changes, files_of=files_of, is_bot=is_bot, max_commits=max_commits,
+        timeout=left, log=log, write_json=write_json, details=details, tick=steps.tick,
+    )
+    if gaps["timed_out"] or gaps["failed"]:
+        parts = [f"{n:,} {why}" for n, why in ((gaps["timed_out"], "ran out of time"), (gaps["failed"], "failed on the "
+                 "server")) if n]
+        warnings.append(f"the line counts of {gaps['timed_out'] + gaps['failed']:,} of {gaps['counted']:,} changelists "
+                        f"are missing ({', '.join(parts)}; {limit}), so the AI evidence from commit sizes is "
+                        f"incomplete; {complete}")
+    commits = [{**{k: c[k] for k in ("change", "user", "date", "desc")}, "files": rel_paths(c["change"], removed=False)}
+               for c in changes]
+
+    steps.start(3, "Listing the project's files")
+    if at_pin is None:
+        at_pin = p4_metrics.list_files(conn, scope, str(pin), report=listing)
     if local:
-        tree = p4_metrics.resolve_local_tree(path, info.get("local_root"), info.get("local_dirs"))
-        workspace = str(info.get("workspace") or "")
-        if workspace:
-            have = p4_metrics.list_files(conn, scope, workspace, sizes=False)
-            diff = p4_metrics.compare_revisions(at_pin, have, scope.fold)
-            if any(diff.values()):
-                own = [m.depot for m in scope.mappings if not m.exclude]
-                ws_change = p4_metrics.latest_change(conn, own, at=workspace)
-                behind = None
-                if 0 < ws_change < pin:
-                    p4_metrics.resolve_view(conn, scope, ws_change)
-                    behind_listing: dict[str, int] = {}
-                    behind = p4_metrics.list_files(conn, scope, str(ws_change), report=behind_listing)
-                    if any(p4_metrics.compare_revisions(behind, have, scope.fold).values()):
-                        behind = None
-                        p4_metrics.resolve_view(conn, scope, pin)
-                if behind is not None:
-                    warnings.append(f"the workspace {workspace} is at change {ws_change}, behind change {pin}; "
-                                    f"everything is measured as of change {ws_change}")
-                    pin, at_pin, listing = ws_change, behind, behind_listing
-                    diff = {}
-                else:
-                    warnings.append(f"the workspace {workspace} differs from change {pin}: {diff['other_revision']} files "
-                                    f"at another revision, {diff['missing']} missing, {diff['extra']} not in the change")
-            record["workspace_check"] = {"workspace": workspace, **diff}
+        steps.start(4, "Checking the local workspace")
         if scope.fold:
             # The folder holds the files with whatever capitals its machine gave them: use those.
             on_disk = {}
@@ -383,54 +478,6 @@ def read_p4(
     if scope.fold:
         scope.tree_case = {p4_metrics.fold_case(rel): rel for rel in at_pin}
 
-    log.info("p4 %s: reading the history of %s up to change %s", path, scope.label(), pin)
-    changes = p4_metrics.history_changes(conn, scope, pin, timeout=timeout, log=log)
-    # File lists and line counts share one time limit; what does not fit is left out with a warning.
-    detail_timeout = p4_metrics.DETAIL_TIMEOUT or timeout
-    started = time.monotonic()
-    files_of, gaps = p4_metrics.describe_files(conn, [c["change"] for c in changes], timeout=detail_timeout, log=log)
-    undescribed = [c for ids in gaps.values() for c in ids]
-    limit = f"P4_DETAIL_TIMEOUT, {detail_timeout:g}s"
-    complete = "LoC, the commit count, contributors and the development period are complete"
-
-    def rel_paths(change: int, removed: bool = True) -> list[str]:
-        return [p4_metrics.unescape(f["depot"][len(scope.history_root):]) for f in files_of.get(change, [])
-                if scope.in_history(f["depot"]) and (removed or f["action"] not in p4_metrics.REMOVED_ACTIONS)]
-
-    unknown = set(undescribed)
-    if undescribed:
-        why = ", ".join(f"{len(gaps[k]):,} {text}" for k, text in (
-            ("timed_out", "ran out of time"), ("failed", "failed on the server"),
-            ("no_record", "had no record from the server")) if gaps[k])
-        warnings.append(
-            f"the file lists of {len(undescribed):,} of {len(changes):,} changelists could not be read ({why}; {limit}): "
-            "their files, line counts and merges are missing, so the AI evidence from commits is incomplete"
-            + ("" if scope.inner else f"; {complete}"))
-    if scope.inner:
-        # Only part of a branch is measured: other parts' commits are not this project's. A changelist without a
-        # file list cannot be checked, so it is kept.
-        changes = [c for c in changes if c["change"] in unknown
-                   or len(files_of.get(c["change"], [])) >= p4_metrics.DESCRIBE_MAX_FILES
-                   or any(not scope.history_to_tree(p).startswith("\0") for p in rel_paths(c["change"]))]
-        if undescribed:
-            warnings.append(
-                f"only part of the branch is measured ({scope.inner.rstrip('/')}), and {len(undescribed):,} changelists "
-                "could not be checked for files in it, so all of them are counted: the commit count may be too high, "
-                "and the contributors and development period may include other parts of the branch; LoC is complete")
-    left = max(0.0, detail_timeout - (time.monotonic() - started))
-    _, merges, gaps = p4_metrics.export_commits_jsonl(
-        conn, scope, churn_path, changes=changes, files_of=files_of, is_bot=is_bot, max_commits=max_commits,
-        timeout=left, log=log, write_json=write_json,
-    )
-    if gaps["timed_out"] or gaps["failed"]:
-        parts = [f"{n:,} {why}" for n, why in ((gaps["timed_out"], "ran out of time"), (gaps["failed"], "failed on the "
-                 "server")) if n]
-        warnings.append(f"the line counts of {gaps['timed_out'] + gaps['failed']:,} of {gaps['counted']:,} changelists "
-                        f"are missing ({', '.join(parts)}; {limit}), so the AI evidence from commit sizes is "
-                        f"incomplete; {complete}")
-    commits = [{**{k: c[k] for k in ("change", "user", "date", "desc")}, "files": rel_paths(c["change"], removed=False)}
-               for c in changes]
-
     # Last change of every file. One outside the history (a stream import) is looked up, so every file has a date.
     by_change = {c["change"]: c for c in changes}
     outside = p4_metrics.change_details(conn, {f.change for f in at_pin.values() if f.change not in by_change})
@@ -440,10 +487,10 @@ def read_p4(
         last_change[rel] = {"change": f.change, "user": known.get("user", ""), "date": known.get("date", "")}
 
     if not local:
-        tree = scratch
         full = bool(info.get("full_download"))
         wanted = list(at_pin) if full else [rel for rel, f in at_pin.items() if p4_needs_content(rel, f.type)]
-        stats = p4_metrics.download(conn, scope, at_pin, tree, wanted, log=log)
+        steps.start(4, "Downloading the files", _downloaded(tree, len(at_pin)))
+        stats = p4_metrics.download(conn, scope, at_pin, tree, wanted, log=log, progress_every=0)
         record["download"] = {"mode": "full" if full else "selective", **stats}
         if not stats["client_deleted"]:
             warnings.append(f"the temporary client {stats['client']} could not be deleted; ask the Perforce admin to "
@@ -452,10 +499,11 @@ def read_p4(
     write_json(churn_path.parent / "p4_source.json", record)
 
     in_history = set(by_change)
+    pinned_files = at_pin
     return GameSource(
         tree=tree, scratch=not local, tree_source="local workspace" if local else "downloaded changelist",
         branch=scope.stream or scope.path, revision=pin, commits=commits, merges=len(merges), last_change=last_change,
-        blame=lambda rel: p4_metrics.blame(conn, at_pin[rel], in_history), to_tree_path=scope.history_to_tree,
+        blame=lambda rel: p4_metrics.blame(conn, pinned_files[rel], in_history), to_tree_path=scope.history_to_tree,
         versioned=set(at_pin) if local else None, warnings=warnings, imports=scope.imports(),
     )
 
@@ -471,13 +519,13 @@ def _hg_rev_given(info: dict[str, Any]) -> str:
 
 def read_hg(
     info: dict[str, Any], scratch: Path, churn_path: Path, *, is_bot: Callable[[str, str], bool], max_commits: int,
-    timeout: int, log: logging.Logger, write_json: Callable[[Path, Any], None],
+    timeout: int, log: logging.Logger, steps: Steps, write_json: Callable[[Path, Any], None],
 ) -> GameSource:
     """One local Mercurial repository, read through a temporary view (see hg_metrics); the working copy is never read."""
     h = hg_metrics.open_repo(Path(str(info.get("repo") or "")), scratch.with_name(scratch.name + "-hgview"), log)
     try:
         return _read_hg(h, info, scratch, churn_path, is_bot=is_bot, max_commits=max_commits, timeout=timeout, log=log,
-                        write_json=write_json)
+                        steps=steps, write_json=write_json)
     except BaseException:
         hg_metrics.close_repo(h)
         raise
@@ -485,7 +533,7 @@ def read_hg(
 
 def _read_hg(
     h: hg_metrics.HgRepo, info: dict[str, Any], scratch: Path, churn_path: Path, *, is_bot: Callable[[str, str], bool],
-    max_commits: int, timeout: int, log: logging.Logger, write_json: Callable[[Path, Any], None],
+    max_commits: int, timeout: int, log: logging.Logger, steps: Steps, write_json: Callable[[Path, Any], None],
 ) -> GameSource:
     name = h.repo.name
     warnings: list[str] = []
@@ -517,19 +565,23 @@ def _read_hg(
                     "files": [hg_metrics.tree_path(p) for p in c.files]} for c in sorted(kept.values(), key=lambda c: -c.rev)]
     merges = sum(1 for c in kept.values() if c.is_merge)
 
-    files_at = hg_metrics.manifest(h, lines)
+    details = max_commits > 0
+    steps.start(2, f"Reading the lines changed in the newest {max_commits:,} commits" if details
+                else "Saving commit messages and finding merges")
     lfs_at = hg_metrics.lfs_files(h, lines)
     exclude = sorted({p for c in kept.values() for p in (*c.lfs, *c.files) if p in c.lfs or p.startswith(".hglf/")}
                      | set(lfs_at))
     detail_timeout = hg_metrics.DETAIL_TIMEOUT or timeout
     counts = hg_metrics.export_commits_jsonl(
         h, f"0:{pin_rev} and not secret()", kept, churn_path, names=names, is_bot=is_bot, max_commits=max_commits,
-        timeout=detail_timeout, log=log, write_json=write_json, exclude=exclude)
+        timeout=detail_timeout, log=log, write_json=write_json, exclude=exclude, details=details, tick=steps.tick)
     if counts["missing"]:
         warnings.append(f"the line counts of {len(counts['missing']):,} of {len(kept):,} commits are missing (they ran out "
                         f"of time; HG_DETAIL_TIMEOUT, {detail_timeout:g}s), so the AI evidence from commit sizes is "
                         "incomplete; LoC, the commit count, contributors and the development period are complete")
 
+    steps.start(3, "Listing the project's files")
+    files_at = hg_metrics.manifest(h, lines)
     # Last change of every file: the newest ancestor of the measured commit that lists it (a clean merge lists none).
     at_lines = {hg_metrics.tree_path(p) for p in files_at}
     last_change: dict[str, dict[str, Any]] = {}
@@ -540,6 +592,7 @@ def _read_hg(
             if rel in at_lines and rel not in last_change:
                 last_change[rel] = {"change": c.rev, "user": names.get(c.author, c.author), "date": c.date}
 
+    steps.start(4, "Exporting the files from the repository", _downloaded(scratch, len(files_at)))
     exported = hg_metrics.export(h, lines, scratch, files_at, lfs_at, log)
     placeholders = exported["largefiles_placeholders"] + exported["lfs_placeholders"]
     if placeholders:

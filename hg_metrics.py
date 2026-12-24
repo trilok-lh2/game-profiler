@@ -459,6 +459,8 @@ class Commit:
     lfs: list[str]
     bookmarks: list[str]
     desc: str
+    added: list[str] = field(default_factory=list)  # of ``files``, the ones the commit added
+    removed: list[str] = field(default_factory=list)
 
     @property
     def is_merge(self) -> bool:
@@ -473,7 +475,8 @@ def tip(h: HgRepo) -> tuple[int, str]:
 def read_commits(h: HgRepo, revset: str, timeout: float) -> list[Commit]:
     """Every visible commit of ``revset``, oldest first. Hidden (obsolete) commits are not visible."""
     fields = ["{rev}", "{node}", "{phase}", "{p1rev}", "{p2rev}", "{branch}", "{date|hgdate}", "{author}", "{get(extras, 'close')}", "{join(file_adds, '" + LIST + "')}",
-              "{join(file_mods, '" + LIST + "')}", "{join(lfs_files, '" + LIST + "')}" if h.lfs else "",
+              "{join(file_mods, '" + LIST + "')}",
+              "{join(file_dels, '" + LIST + "')}", "{join(lfs_files, '" + LIST + "')}" if h.lfs else "",
               "{join(bookmarks, '" + LIST + "')}", "{desc}"]
     out = run_hg(h, "log", "-r", revset, "-T", SEP.join(fields) + REC, timeout=timeout)
     commits = []
@@ -481,15 +484,17 @@ def read_commits(h: HgRepo, revset: str, timeout: float) -> list[Commit]:
         parts = raw.split(SEP.encode())
         if len(parts) < len(fields):
             continue
-        rev, node, phase, p1, p2, branch, hgdate, author, close, adds, mods, lfs, marks = parts[:13]
+        rev, node, phase, p1, p2, branch, hgdate, author, close, adds, mods, dels, lfs, marks = parts[:14]
         when = int(float(_text(hgdate).split()[0] or 0))  # seconds since 1970 in UTC; the offset is the author's zone
-        names = [fs_decode(p) for p in (adds.split(LIST.encode()) + mods.split(LIST.encode())) if p]
+        added = [fs_decode(p) for p in adds.split(LIST.encode()) if p]
+        names = added + [fs_decode(p) for p in mods.split(LIST.encode()) if p]
         commits.append(Commit(
             rev=int(rev), node=_text(node), phase=_text(phase), p1=int(p1), p2=int(p2), branch=_text(branch),
             when=when, date=datetime.fromtimestamp(when, tz=timezone.utc).isoformat() if when > 0 else "",
             author=_text(author), closes=_text(close) == "1",
             files=names, lfs=[fs_decode(p) for p in lfs.split(LIST.encode()) if p],
-            bookmarks=[_text(b) for b in marks.split(LIST.encode()) if b], desc=_text(SEP.encode().join(parts[13:])),
+            bookmarks=[_text(b) for b in marks.split(LIST.encode()) if b], desc=_text(SEP.encode().join(parts[14:])),
+            added=added, removed=[fs_decode(p) for p in dels.split(LIST.encode()) if p],
         ))
     return sorted(commits, key=lambda c: c.rev)
 
@@ -729,9 +734,12 @@ def _count(lines: list[bytes]) -> list[dict[str, Any]]:
 def export_commits_jsonl(
     h: HgRepo, revset: str, keep: dict[int, Commit], out_path: Path, *, names: dict[str, str],
     is_bot: Callable[[str, str], bool], max_commits: int, timeout: float, log: logging.Logger | None = None,
-    write_json: Callable[[Path, Any], None] | None = None, exclude: list[str] = (),
+    write_json: Callable[[Path, Any], None] | None = None, exclude: list[str] = (), details: bool = True,
+    tick: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, Any]:
-    """Per-commit line counts, newest first, in the shape the other systems write. Merges are written without files.
+    """One JSON object per commit, newest first, with its full message and changed files and, with ``details``, its
+    line counts, in the shape the other systems write. Merges are written without line counts. Without ``details``
+    no patch is read: the log already has the rest.
 
     One ``hg log -p --git`` stream. ``exclude`` (largefiles placeholders, LFS files) is left out of the patches.
     Past ``timeout`` the commits already read are kept and the rest have no line counts (``missing``)."""
@@ -743,7 +751,7 @@ def export_commits_jsonl(
     counted: dict[int, list[dict[str, Any]]] = {}
     lowest = None  # every commit above this one has been seen or has no patch left after ``exclude``
     timed_out = capped = False
-    budget = max_commits if max_commits and len(keep) > max_commits else 0
+    budget = max_commits if details and max_commits and len(keep) > max_commits else 0
     buf = b""
     head = (REC + "C" + SEP).encode()
 
@@ -756,9 +764,12 @@ def export_commits_jsonl(
         lowest = rev
         if rev in keep:
             counted[rev] = [] if keep[rev].is_merge else _count(body.split(b"\n"))
+            if tick is not None:
+                tick(len(counted), len(keep), "commits")
         return not (budget and len(counted) >= budget)
 
-    try:
+    def read_patches() -> None:
+        nonlocal lowest, capped, buf
         going = True
         for chunk in _stream(h, args, timeout, log):
             buf += chunk
@@ -774,8 +785,14 @@ def export_commits_jsonl(
             if buf:
                 take(buf)
             lowest = -1
-    except subprocess.TimeoutExpired:
-        timed_out = True
+
+    if not details:
+        lowest = -1  # nothing to read: every commit is written without line counts
+    else:
+        try:
+            read_patches()
+        except subprocess.TimeoutExpired:
+            timed_out = True
     covered = [r for r in keep if lowest is not None and r > lowest] if not capped else []
     missing = sorted(r for r in keep if r not in counted and r not in covered) if timed_out else []
     rows = {r: counted.get(r, []) for r in [*counted, *covered] if r in keep}
@@ -785,11 +802,18 @@ def export_commits_jsonl(
             c = keep[rev]
             name = names.get(c.author, c.author)
             files = rows[rev]
-            fh.write(json.dumps({
+            record = {
                 "sha": str(rev), "node": c.node, "author_name": name, "author_email": "", "author_date": c.date,
-                "subject": c.desc.split("\n", 1)[0], "is_bot": bool(is_bot(name, "")), "files": files,
-                "additions": sum(f["additions"] for f in files), "deletions": sum(f["deletions"] for f in files),
-            }, ensure_ascii=False) + "\n")
+                "subject": c.desc.split("\n", 1)[0], "message": c.desc, "is_bot": bool(is_bot(name, "")),
+            }
+            added = set(c.added)
+            changed = sorted([{"path": tree_path(p), "action": "added" if p in added else "modified"} for p in c.files]
+                             + [{"path": tree_path(p), "action": "deleted"} for p in c.removed], key=lambda x: x["path"])
+            record.update(files_changed=len(changed), changed_files=changed)
+            if details:
+                record.update(files=files, additions=sum(f["additions"] for f in files),
+                              deletions=sum(f["deletions"] for f in files))
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
     if capped and write_json is not None:
         write_json(out_path.parent / "commits_detail_meta.json", {
             "capped": True, "total_commits": len(keep), "detail_commits_exported": len(rows), "detail_limit": max_commits,
