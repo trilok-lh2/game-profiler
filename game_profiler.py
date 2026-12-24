@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Profile game codebases kept in Subversion or Plastic SCM (Unity Version Control).
+"""Profile game codebases kept in Subversion, Plastic SCM (Unity Version Control) or Perforce (Helix Core).
 
 For each project: total, handwritten, generated and third-party lines of code, commit count, contributor count,
 development period, and rule-based evidence of AI-written code. Everything follows fixed rules; no LLM is used.
@@ -7,6 +7,7 @@ development period, and rule-based evidence of AI-written code. Everything follo
 Usage:
   SVN_PASSWORD=... python game_profiler.py --svn-url https://host/svn/game/trunk --svn-user alice
   PLASTIC_PASSWORD=... python game_profiler.py --plastic-server host:8087 --plastic-user alice --plastic-repo game
+  P4_PASSWORD=... python game_profiler.py --p4-port ssl:host:1666 --p4-user alice --p4-path //depot/Game/Main
 
   # Continue an interrupted run
   python game_profiler.py --resume outputs/raw-extracts/raw-extract-HOST-STAMP
@@ -35,6 +36,7 @@ from typing import Any
 import ai_evidence
 import game_metrics
 import game_sources
+import p4_metrics
 import plastic_metrics
 import summary_xlsx
 import svn_metrics
@@ -80,6 +82,7 @@ BOT_NAME_PATTERNS = [
 # Anything that can end up in a log line, a traceback or a support bundle goes through redact_secrets().
 URL_CREDENTIAL_RE = re.compile(r"(https?://)[^/\s:@'\"]+:[^@/\s'\"]+@", re.I)
 AUTH_HEADER_RE = re.compile(r"(Authorization\s*[:=]\s*(?:(?:Bearer|Basic|token)\s+)?)\S+", re.I)
+P4_SECRET_RE = re.compile(r"(P4PASSWD\s*=\s*)\S+")
 
 
 def redact_secrets(text: str) -> str:
@@ -87,6 +90,7 @@ def redact_secrets(text: str) -> str:
     if not text:
         return text
     text = URL_CREDENTIAL_RE.sub(r"\1***:***@", text)
+    text = P4_SECRET_RE.sub(r"\1***", text)
     return AUTH_HEADER_RE.sub(r"\1***", text)
 
 
@@ -129,7 +133,8 @@ FIELD_SOURCES = {
     "open_source_loc_pct": "Same as in codebase-profiler: share of code lines in package-manager folders, under a folder with an "
     "open-source LICENSE / COPYING file (one in the top folder covers the whole project), or with an SPDX tag. It says how "
     "the code is licensed, not who wrote it, and overlaps the other line counts.",
-    "commit_count": "Revisions of the whole project (all branches, merges included). Plastic changeset 0 is left out.",
+    "commit_count": "Revisions of the whole project (all branches, merges included). Plastic changeset 0 is left out. "
+    "Perforce: submitted changelists of the history path (the folder above the branch, or the linked streams).",
     "contributor_count": "Different account names, ignoring case. Build and bot accounts are left out and listed in game_history.json.",
     "development_period": "First to last commit date (UTC).",
     "vibe_coded": "Yes = one direct trace or a tool file (CLAUDE.md, .cursor) of an AI tool, or two "
@@ -263,8 +268,8 @@ CARTHAGE_MARKERS = frozenset({"cartfile.resolved", "cartfile"})
 class RepoTarget:
     org: str  # server host
     full_name: str  # <host>/<project>
-    vcs: str  # svn | plastic
-    meta: dict[str, Any]  # how to reach it: meta["svn"] or meta["plastic"], never a password
+    vcs: str  # svn | plastic | p4
+    meta: dict[str, Any]  # how to reach it: meta["svn"], meta["plastic"] or meta["p4"], never a password
 
 
 def safe_name(name: str) -> str:
@@ -871,17 +876,130 @@ def build_svn_targets(
     return sorted(targets, key=lambda t: t.full_name.lower())
 
 
+_P4_CONNS: dict[tuple[str, str], p4_metrics.P4Conn] = {}
+_P4_LOCK = threading.Lock()
+
+
+def p4_connection(target: RepoTarget, log: logging.Logger | None = None) -> p4_metrics.P4Conn:
+    """One connection per (server, user), shared by every Perforce target of the run.
+
+    The password comes from ``P4_PASSWORD`` only (never a CLI argument, never repos.json), so a resumed run needs the
+    variable set again. It reaches ``p4`` in the environment and is turned into a ticket by ``p4 login -p``."""
+    info = target.meta.get("p4") or {}
+    key = (str(info.get("port") or ""), str(info.get("user") or ""))
+    with _P4_LOCK:
+        conn = _P4_CONNS.get(key)
+        if conn is None:
+            conn = p4_metrics.P4Conn(port=key[0], user=key[1], password=os.environ.get("P4_PASSWORD", ""),
+                                     client_prefix=str(info.get("client_prefix") or ""))
+            p4_metrics.connect(conn, log, fingerprint=str(info.get("fingerprint") or ""))
+            _P4_CONNS[key] = conn
+        return conn
+
+
+def _per_path(values: list[str], flag: str) -> tuple[str, dict[str, str]]:
+    """``VALUE`` for every path, or ``PATH=VALUE`` for one (repeatable)."""
+    default, per = "", {}
+    for item in values:
+        key, sep, value = item.rpartition("=")
+        if sep and key.strip().startswith("//"):
+            try:
+                per[p4_metrics.normalize_depot_path(key)] = value.strip()
+            except ValueError as exc:
+                raise SystemExit(f"{flag}: {exc}")
+        elif default:
+            raise SystemExit(f"{flag} without PATH= can be given once")
+        else:
+            default = item.strip()
+    return default, per
+
+
+def build_p4_targets(
+    port: str,
+    user: str,
+    paths: list[str],
+    *,
+    history_paths: list[str] | None = None,
+    changelist: int = 0,
+    local_root: str = "",
+    local_dirs: list[str] | None = None,
+    workspaces: list[str] | None = None,
+    fingerprint: str = "",
+    client_prefix: str = "",
+    full_download: bool = False,
+) -> list[RepoTarget]:
+    """One target per depot path or stream: org is the server host, full_name ``<host>/<depot path>``."""
+    if not port.strip():
+        raise SystemExit("--p4-path needs --p4-port")
+    history_default, history_per = _per_path(history_paths or [], "--p4-history-path")
+    workspace_default, workspace_per = _per_path(workspaces or [], "--p4-workspace")
+    overrides: dict[str, str] = {}
+    for item in local_dirs or []:
+        key, sep, folder = item.rpartition("=")
+        if not sep or not key.strip() or not folder.strip():
+            raise SystemExit(f"--p4-local-dir expects PATH=DIR, got {item!r}")
+        try:
+            overrides[p4_metrics.normalize_depot_path(key)] = folder.strip()
+        except ValueError as exc:
+            raise SystemExit(str(exc))
+    for value in [history_default, *history_per.values()]:
+        if value:
+            try:
+                p4_metrics.normalize_depot_path(value)
+            except ValueError as exc:
+                raise SystemExit(f"--p4-history-path: {exc}")
+    host = port.strip().rsplit(":", 1)[0].split(":")[-1] if ":" in port else port.strip()
+    org = re.sub(r"[^A-Za-z0-9._-]+", "-", host).strip("-") or "p4"
+    targets: list[RepoTarget] = []
+    seen: set[str] = set()
+    for raw in paths:
+        try:
+            path = p4_metrics.normalize_depot_path(raw)
+        except ValueError as exc:
+            raise SystemExit(str(exc))
+        if path in seen:
+            continue
+        seen.add(path)
+        history = history_per.get(path, history_default)
+        workspace = workspace_per.get(path, workspace_default)
+        targets.append(
+            RepoTarget(
+                org=org,
+                full_name=f"{org}/{p4_metrics.slug_for(path)}",
+                meta={"p4": {
+                    "port": port.strip(), "user": user, "path": path,
+                    **({"history_path": p4_metrics.normalize_depot_path(history)} if history else {}),
+                    **({"changelist": changelist} if changelist else {}),
+                    **({"local_root": local_root} if local_root else {}),
+                    **({"local_dirs": {path: overrides[path]}} if path in overrides else {}),
+                    **({"workspace": workspace} if workspace else {}),
+                    **({"fingerprint": fingerprint} if fingerprint else {}),
+                    **({"client_prefix": client_prefix} if client_prefix else {}),
+                    **({"full_download": True} if full_download else {}),
+                }},
+                vcs="p4",
+            )
+        )
+    if not targets:
+        raise SystemExit("--p4-port needs at least one --p4-path")
+    if (workspace_default or workspace_per) and not (local_root or overrides):
+        raise SystemExit("--p4-workspace names the workspace of a local folder: give --p4-local-root or --p4-local-dir")
+    return sorted(targets, key=lambda t: t.full_name.lower())
+
+
+VCS_NAMES = {"svn": "subversion", "plastic": "plastic", "p4": "perforce"}
+
+
 def empty_summary_row(target: RepoTarget) -> dict[str, Any]:
     row: dict[str, Any] = {k: "" for k in SUMMARY_FIELDS}
-    row.update(org=target.org, repo=target.full_name.split("/", 1)[-1],
-               vcs="subversion" if target.vcs == "svn" else target.vcs)
+    row.update(org=target.org, repo=target.full_name.split("/", 1)[-1], vcs=VCS_NAMES.get(target.vcs, target.vcs))
     return row
 
 
 def process_repo(
     target: RepoTarget, *, run_dir: Path, clones_dir: Path, log: logging.Logger
 ) -> dict[str, Any]:
-    """One Subversion or Plastic project or repository: file buckets, history totals and AI evidence, by fixed rules."""
+    """One Subversion, Plastic or Perforce project: file buckets, history totals and AI evidence, by fixed rules."""
     slug = safe_name(target.full_name.replace("/", "__"))
     project_dir = run_dir / "projects" / slug
     project_dir.mkdir(parents=True, exist_ok=True)
@@ -899,6 +1017,8 @@ def process_repo(
             source = game_sources.read_plastic(
                 plastic_connection(target, log), target.meta["plastic"], scratch, churn_path, **options
             )
+        elif target.vcs == "p4":
+            source = game_sources.read_p4(p4_connection(target, log), target.meta["p4"], scratch, churn_path, **options)
         else:
             raise RuntimeError(f"unsupported version-control system: {target.vcs}")
 
@@ -919,6 +1039,12 @@ def process_repo(
             log=log,
         )
         tree.warnings.extend(source.warnings)
+        for folder, depot in sorted(source.imports.items()):
+            inside = [f for f in tree.files if f.path.startswith(folder)]
+            tree.warnings.append(
+                f"stream import {folder.rstrip('/')} ({depot}) is counted as the studio's own code: "
+                f"{sum(f.loc for f in inside)} LoC, {sum(f.loc for f in inside if f.bucket == game_metrics.HANDWRITTEN)} "
+                "of them handwritten; its commits count only inside the history path")
         loc = game_metrics.report(tree)
         loc["scc_version"] = _tool_version(["scc", "--version"])
         row["open_source_loc_pct"] = loc["open_source_loc_pct"] = open_source_loc_pct(source.tree)
@@ -980,11 +1106,11 @@ def load_targets_from_repos_json(path: Path) -> list[RepoTarget]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         targets = [RepoTarget(org=t["org"], full_name=t["full_name"], vcs=t["vcs"], meta=t["meta"]) for t in data]
-        ok = bool(targets) and all(t.vcs in ("svn", "plastic") and t.vcs in t.meta for t in targets)
+        ok = bool(targets) and all(t.vcs in ("svn", "plastic", "p4") and t.vcs in t.meta for t in targets)
     except (OSError, ValueError, KeyError, TypeError):
         ok = False
     if not ok:
-        raise SystemExit(f"--resume: {path} does not describe a Subversion or Plastic run")
+        raise SystemExit(f"--resume: {path} does not describe a Subversion, Plastic or Perforce run")
     return targets
 
 
@@ -1121,6 +1247,30 @@ def main() -> int:
                         "instead of downloaded")
     parser.add_argument("--plastic-local-dir", action="append", default=[], metavar="REPO=DIR",
                         help="Measure this repository from an existing workspace (repeatable)")
+    parser.add_argument("--p4-port", default="",
+                        help="Perforce server (P4PORT), e.g. ssl:perforce.example.com:1666. The password is read from "
+                        "P4_PASSWORD and given to p4 in the environment only; it becomes a ticket with `p4 login -p`.")
+    parser.add_argument("--p4-user", default="", help="Perforce user name")
+    parser.add_argument("--p4-path", action="append", default=[],
+                        help="Depot path or stream whose files are measured, e.g. //depot/Game/Main or //Game/main "
+                        "(repeatable). Commits come from the history path: the folder above a branch folder (Main, Dev, "
+                        "Release…), or the streams linked to this one by parent and child")
+    parser.add_argument("--p4-history-path", action="append", default=[], metavar="[PATH=]HISTORY",
+                        help="Count commits under this depot path instead (for all paths, or PATH=HISTORY for one)")
+    parser.add_argument("--p4-changelist", type=int, default=0,
+                        help="Measure as of this submitted changelist (default: the newest when the run starts)")
+    parser.add_argument("--p4-local-root", default="",
+                        help="Folder of synced workspaces (ROOT/<path under the depot>): measured in place, never changed")
+    parser.add_argument("--p4-local-dir", action="append", default=[], metavar="PATH=DIR",
+                        help="Measure this depot path from an existing workspace folder (repeatable)")
+    parser.add_argument("--p4-workspace", action="append", default=[], metavar="[PATH=]NAME",
+                        help="The workspace (client) name of the local folder: every file's revision is compared with "
+                        "the pinned changelist. Read only; the workspace is never used or changed")
+    parser.add_argument("--p4-fingerprint", default="", help="SSL fingerprint of the server, verified with its admin")
+    parser.add_argument("--p4-client-prefix", default="",
+                        help="Put in front of the temporary download client's name (lh2-profiler-<random>)")
+    parser.add_argument("--p4-full-download", action="store_true",
+                        help="Download every file, binary assets included, instead of leaving empty placeholders")
     parser.add_argument("--ui", action="store_true", help="Open the local browser interface")
     parser.add_argument("--ui-host", default="127.0.0.1")
     parser.add_argument("--ui-port", type=int, default=8766)
@@ -1134,8 +1284,8 @@ def main() -> int:
 
     if args.workers < 1 or args.end_retry_passes < 0:
         raise SystemExit("--workers must be at least 1 and --end-retry-passes at least 0")
-    if args.svn_url and args.plastic_server:
-        raise SystemExit("--svn-url and --plastic-server are different version-control systems; pick one")
+    if sum(map(bool, (args.svn_url, args.plastic_server, args.p4_port or args.p4_path))) > 1:
+        raise SystemExit("--svn-url, --plastic-server and --p4-port are different version-control systems; pick one")
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     if args.resume:
@@ -1151,8 +1301,15 @@ def main() -> int:
             all_targets = build_plastic_targets(
                 args.plastic_server, args.plastic_user, args.plastic_repo, args.plastic_local_root, args.plastic_local_dir
             )
+        elif args.p4_port or args.p4_path:
+            all_targets = build_p4_targets(
+                args.p4_port, args.p4_user, args.p4_path, history_paths=args.p4_history_path,
+                changelist=args.p4_changelist, local_root=args.p4_local_root, local_dirs=args.p4_local_dir,
+                workspaces=args.p4_workspace, fingerprint=args.p4_fingerprint, client_prefix=args.p4_client_prefix,
+                full_download=args.p4_full_download,
+            )
         else:
-            raise SystemExit("Nothing to profile: give --svn-url, --plastic-server, --resume or --ui")
+            raise SystemExit("Nothing to profile: give --svn-url, --plastic-server, --p4-port, --resume or --ui")
         run_dir = args.output_dir / f"raw-extract-{safe_name(all_targets[0].org)}-{stamp}"
 
     vcs = all_targets[0].vcs
@@ -1161,6 +1318,8 @@ def main() -> int:
     if vcs == "plastic" and not plastic_metrics.cm_available():
         raise SystemExit("The `cm` command is not on PATH "
                          "(https://docs.unity.com/en-us/unity-version-control/uvcs-cli/version-control-cli).")
+    if vcs == "p4" and not p4_metrics.p4_available():
+        raise SystemExit("The `p4` command is not on PATH (https://www.perforce.com/downloads/helix-command-line-client-p4).")
     if not shutil.which("scc"):
         raise SystemExit("The `scc` command is not on PATH (https://github.com/boyter/scc).")
 
@@ -1210,7 +1369,7 @@ def main() -> int:
     progress = checkpoint.progress_snapshot()
     manifest = {
         "created_at": stamp,
-        "vcs": "subversion" if vcs == "svn" else "plastic",
+        "vcs": VCS_NAMES.get(vcs, vcs),
         "repos": len(all_targets),
         "ok": progress["ok"],
         "failed": progress["failed"],

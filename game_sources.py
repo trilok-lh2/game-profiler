@@ -1,21 +1,29 @@
-"""Reads one Subversion or Plastic project into one shape both systems share.
+"""Reads one Subversion, Plastic or Perforce project into one shape all systems share.
 
 One revision is pinned at the start. The history up to it and the files at it are what every number describes, so work
 committed while the run is going does not change the result.
 
-  history   all branches: the project root in Subversion, the whole repository in Plastic. Merges count as commits.
-  files     one branch: trunk (or the URL given) in Subversion, the main branch in Plastic
+  history   all branches: the project root in Subversion, the whole repository in Plastic, in Perforce the folder
+            above the branch folder or the streams linked to the chosen one. Merges and integrations count as commits.
+  files     one branch: trunk (or the URL given) in Subversion, the main branch in Plastic, the path or stream given
+            in Perforce
 """
 from __future__ import annotations
 
+import functools
 import json
 import logging
+import os
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+import ai_evidence
+import game_metrics
+import p4_metrics
 import plastic_metrics
 import svn_metrics
 
@@ -38,6 +46,7 @@ class GameSource:
     external_dirs: list[str] = field(default_factory=list)
     ignore_text: str = ""
     warnings: list[str] = field(default_factory=list)
+    imports: dict[str, str] = field(default_factory=dict)  # Perforce stream imports: tree folder -> depot path
 
 
 def _attach_files(commits: list[dict[str, Any]], churn_path: Path) -> None:
@@ -234,4 +243,168 @@ def read_plastic(
         tree=tree, scratch=not local, tree_source="local workspace" if local else "downloaded changeset",
         branch=branch, revision=head, commits=commits, merges=len(merges), last_change=last_change,
         blame=lambda path: plastic_metrics.blame(conn, repo, path, head), versioned=versioned, warnings=warnings,
+    )
+
+
+# ── Perforce ────────────────────────────────────────────────────────────────
+
+# Files whose content a rule reads, downloaded whatever type they are stored as. A test checks that the names the
+# rules in game_profiler.py use are all here.
+P4_RULE_FILE_NAMES = frozenset({
+    "package.json", "projectversion.txt", "project.godot",
+    # package-manager lock files and manifests next to vendor folders (game_profiler.LOCKFILE_BACKED_DEP_DIRS)
+    "composer.lock", "composer.json", "go.mod", "go.sum", "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
+    "npm-shrinkwrap.json", "podfile.lock", "podfile", "bower.json", "cartfile.resolved", "cartfile",
+    # ignore files
+    ".gitignore", ".p4ignore", ".ignore", ".sccignore", *ai_evidence.IGNORE_FILES,
+})
+P4_RULE_FILE_EXTS = frozenset({".uproject", ".uplugin", ".meta", ".yyp", ".cryproject"})
+_P4_LICENCE_NAME = re.compile(r"^(?:licen[sc]e|copying|copyright|unlicense)(?:[-._].*)?$", re.I)
+# Text assets scc does not count: an empty placeholder keeps their names for the rules without their bytes.
+P4_TEXT_ASSET_EXTS = frozenset({
+    ".unity", ".prefab", ".asset", ".mat", ".anim", ".controller", ".overridecontroller", ".physicmaterial",
+    ".physicsmaterial2d", ".mask", ".playable", ".signal", ".lighting", ".terrainlayer", ".mixer", ".rendertexture",
+    ".flare", ".guiskin", ".fontsettings", ".spriteatlas", ".spriteatlasv2", ".brush", ".cubemap", ".giparams",
+    ".preset", ".shadervariants", ".tres", ".fbx", ".obj", ".dae", ".ma", ".mtl", ".ply", ".stl", ".gltf",
+})
+
+
+@functools.lru_cache(maxsize=1)
+def scc_known_names() -> tuple[frozenset[str], frozenset[str]]:
+    """``(extensions, file names)`` scc counts, from ``scc --languages``: a file scc reads must be downloaded."""
+    try:
+        out = subprocess.run(["scc", "--languages"], capture_output=True, text=True, timeout=60).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return frozenset(), frozenset()
+    exts, names = set(), set()
+    for line in out.splitlines():
+        m = re.search(r"\(([^()]*)\)\s*$", line)
+        for item in (m.group(1).split(",") if m else []):
+            item = item.strip().lower()
+            if not item:
+                continue
+            names.add(item)  # "makefile", "cmakelists.txt", ".dockerignore"
+            if not item.startswith("."):
+                exts.add("." + item)
+    return frozenset(exts), frozenset(names)
+
+
+def p4_needs_content(rel: str, ftype: str) -> bool:
+    """Whether a file must be downloaded for the numbers to be the same as with a full download.
+
+    Downloaded: code and everything else scc counts, files the rules read, and other small text. Left as an empty
+    placeholder: binary files (art, audio, packages) and text assets scc does not count (scenes, prefabs)."""
+    name = rel.rsplit("/", 1)[-1].lower()
+    ext = os.path.splitext(name)[1]
+    if ftype.startswith("symlink"):
+        return False
+    if name in P4_RULE_FILE_NAMES or ext in P4_RULE_FILE_EXTS or _P4_LICENCE_NAME.match(name) or ai_evidence.is_tool_path(rel):
+        return True
+    exts, names = scc_known_names()
+    if ext in exts or name in names or ext in game_metrics.SOURCE_EXTS:
+        return True
+    if ext in P4_TEXT_ASSET_EXTS:
+        return False
+    return p4_metrics.is_text_type(ftype)
+
+
+def read_p4(
+    conn: p4_metrics.P4Conn, info: dict[str, Any], scratch: Path, churn_path: Path, *,
+    is_bot: Callable[[str, str], bool], max_commits: int, timeout: int, log: logging.Logger,
+    write_json: Callable[[Path, Any], None],
+) -> GameSource:
+    path = str(info.get("path") or "")
+    scope = p4_metrics.resolve_scope(conn, path, str(info.get("history_path") or ""))
+    warnings = scope.warnings
+    latest = p4_metrics.latest_change(conn, ["//"])
+    pin = int(info.get("changelist") or 0) or latest
+    if not latest or pin > latest:
+        raise p4_metrics.P4Error(f"change {pin} is not a submitted changelist on {conn.port} (newest: {latest})")
+    p4_metrics.resolve_view(conn, scope, pin)
+    log.info("p4 %s: pinned at change %s; lines from %s, commits from %s", path, pin, scope.stream or scope.path,
+             scope.label())
+    at_pin = p4_metrics.list_files(conn, scope, str(pin))
+    record: dict[str, Any] = {"lines_path": scope.path, "stream": scope.stream, "history_paths": [p + "..." for p in scope.history],
+                              "imports": scope.imports()}
+
+    local = bool(info.get("local_root") or info.get("local_dirs"))
+    if local:
+        tree = p4_metrics.resolve_local_tree(path, info.get("local_root"), info.get("local_dirs"))
+        workspace = str(info.get("workspace") or "")
+        if workspace:
+            have = p4_metrics.list_files(conn, scope, workspace, sizes=False)
+            diff = p4_metrics.compare_revisions(at_pin, have)
+            if any(diff.values()):
+                own = [m.depot for m in scope.mappings if not m.exclude]
+                ws_change = p4_metrics.latest_change(conn, own, at=workspace)
+                behind = None
+                if 0 < ws_change < pin:
+                    p4_metrics.resolve_view(conn, scope, ws_change)
+                    behind = p4_metrics.list_files(conn, scope, str(ws_change))
+                    if any(p4_metrics.compare_revisions(behind, have).values()):
+                        behind = None
+                        p4_metrics.resolve_view(conn, scope, pin)
+                if behind is not None:
+                    warnings.append(f"the workspace {workspace} is at change {ws_change}, behind change {pin}; "
+                                    f"everything is measured as of change {ws_change}")
+                    pin, at_pin = ws_change, behind
+                    diff = {}
+                else:
+                    warnings.append(f"the workspace {workspace} differs from change {pin}: {diff['other_revision']} files "
+                                    f"at another revision, {diff['missing']} missing, {diff['extra']} not in the change")
+            record["workspace_check"] = {"workspace": workspace, **diff}
+        disk = p4_metrics.compare_sizes(tree, at_pin)
+        record["folder_check"] = disk
+        if disk["missing"] or disk["size_differs"]:
+            warnings.append(f"the local folder lacks {disk['missing']} files of change {pin} and {disk['size_differs']} "
+                            "files differ in size")
+        if not workspace:
+            warnings.append(f"the local folder was compared with change {pin} by file names and sizes only, so it is "
+                            "not fully verified; give the workspace name to compare every file's revision")
+
+    log.info("p4 %s: reading the history of %s up to change %s", path, scope.label(), pin)
+    changes = p4_metrics.history_changes(conn, scope, pin, timeout=timeout, log=log)
+    files_of = p4_metrics.describe_files(conn, [c["change"] for c in changes], timeout=timeout, log=log)
+
+    def rel_paths(change: int, removed: bool = True) -> list[str]:
+        return [p4_metrics.unescape(f["depot"][len(scope.history_root):]) for f in files_of.get(change, [])
+                if scope.in_history(f["depot"]) and (removed or f["action"] not in p4_metrics.REMOVED_ACTIONS)]
+
+    if scope.inner:
+        # Only part of a branch is measured: other parts' commits are not this project's.
+        changes = [c for c in changes if len(files_of.get(c["change"], [])) >= p4_metrics.DESCRIBE_MAX_FILES
+                   or any(not scope.history_to_tree(p).startswith("\0") for p in rel_paths(c["change"]))]
+    _, merges = p4_metrics.export_commits_jsonl(
+        conn, scope, churn_path, changes=changes, files_of=files_of, is_bot=is_bot, max_commits=max_commits,
+        timeout=timeout, log=log, write_json=write_json,
+    )
+    commits = [{**{k: c[k] for k in ("change", "user", "date", "desc")}, "files": rel_paths(c["change"], removed=False)}
+               for c in changes]
+
+    # Last change of every file. One outside the history (a stream import) is looked up, so every file has a date.
+    by_change = {c["change"]: c for c in changes}
+    outside = p4_metrics.change_details(conn, {f.change for f in at_pin.values() if f.change not in by_change})
+    last_change = {}
+    for rel, f in at_pin.items():
+        known = by_change.get(f.change) or outside.get(f.change) or {}
+        last_change[rel] = {"change": f.change, "user": known.get("user", ""), "date": known.get("date", "")}
+
+    if not local:
+        tree = scratch
+        full = bool(info.get("full_download"))
+        wanted = list(at_pin) if full else [rel for rel, f in at_pin.items() if p4_needs_content(rel, f.type)]
+        stats = p4_metrics.download(conn, scope, at_pin, tree, wanted, log=log)
+        record["download"] = {"mode": "full" if full else "selective", **stats}
+        if not stats["client_deleted"]:
+            warnings.append(f"the temporary client {stats['client']} could not be deleted; ask the Perforce admin to "
+                            "remove it")
+    record["pinned_change"] = pin
+    write_json(churn_path.parent / "p4_source.json", record)
+
+    in_history = set(by_change)
+    return GameSource(
+        tree=tree, scratch=not local, tree_source="local workspace" if local else "downloaded changelist",
+        branch=scope.stream or scope.path, revision=pin, commits=commits, merges=len(merges), last_change=last_change,
+        blame=lambda rel: p4_metrics.blame(conn, at_pin[rel], in_history), to_tree_path=scope.history_to_tree,
+        versioned=set(at_pin) if local else None, warnings=warnings, imports=scope.imports(),
     )
