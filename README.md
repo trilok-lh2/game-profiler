@@ -57,17 +57,18 @@ The evidence behind each number is in `projects/<name>/`: `game_loc.json` (which
 
 ## Start it
 
-With Docker, which includes everything (the Plastic client only on Intel/AMD computers; `p4` on Intel/AMD and ARM):
+Nothing has to be installed first. Pick one:
 
-```bash
-docker compose up -d --build
-```
+| | Windows | macOS | Linux | Opens on |
+|---|---|---|---|---|
+| Directly | `run.bat` | `run.command` | `./run.sh` | <http://127.0.0.1:8766> |
+| In Docker | `run-docker.bat` | `run-docker.command` | `./run-docker.sh` | <http://localhost:8767> |
 
-Then open <http://localhost:8767>.
+**Directly:** the first start downloads what is missing (Python, `scc`, `svn`, and Perforce's `p4` r25.2, checked against its SHA-256) into `.tools`, without admin rights. If a download is blocked (for example `cdist2.perforce.com` for `p4`), the page still opens and says which kind of project cannot be read until the tool is there. Perforce publishes no `p4` r25.2 for Intel Macs; install `p4` yourself there or use Docker. Plastic needs Unity's client (`cm`), which is large and asks for admin rights, so you are asked first. A "no" is remembered in `.tools/no-plastic`; delete that file to be asked again. `SETUP_PLASTIC=1` installs it without the question, `SETUP_PLASTIC=0` never asks. On Linux this works on Debian and Ubuntu (Intel/AMD); elsewhere use Docker.
+
+**In Docker:** the image holds every tool (`p4` on Intel/AMD and ARM, the Plastic client only on Intel/AMD computers). If Docker is missing, you are asked before it is installed. With Docker in place, `docker compose up -d --build` does the same.
 
 **Newest commits to read in detail** on the page (default 1000) sets how many commits get lines added and removed; every other number always covers the whole history. On the command line it is `EXTRACT_COMMIT_DETAIL_LIMIT`.
-
-Without Docker, run `./run.sh` (Windows: `run.bat`) and open <http://127.0.0.1:8766>. The first start sets up Python packages and `scc`. You need `svn` for Subversion, `cm` for Plastic and `p4` for Perforce.
 
 From the command line:
 
@@ -143,7 +144,9 @@ What has been tested, and what has not:
 - **Never tested on a real client server.** Not tried: SSL servers and fingerprints, LDAP, SSO or other logins, unicode
   servers, edge and replica servers, a server on Windows, real limits (`MaxResults`, `MaxScanRows`, `MaxLockTime`),
   triggers on client creation, protections that hide part of a path, very large depots (how long a run takes and how
-  much load it puts on the server are unknown), and the launchers outside Docker.
+  much load it puts on the server are unknown). Of the launchers, `run.bat` was tested on Windows 11 (x64), with
+  `p4` downloaded and with the download blocked; `run.sh`, `run.command` and the `run-docker` launchers were not run
+  with Perforce.
 
 Known limits:
 

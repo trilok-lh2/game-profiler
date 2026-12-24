@@ -371,7 +371,8 @@ def connect(conn: P4Conn, log: logging.Logger | None = None, fingerprint: str = 
       security level 3 works too. If there is no password set on the account the login fails harmlessly.
     """
     if not p4_available():
-        raise P4Error("`p4` is not installed (the Perforce command-line client)")
+        raise P4Error("`p4` (the Perforce command-line client) is missing. Close the profiler and start it with run.bat, "
+                      "run.sh or run.command, which set it up.")
     if conn.port.startswith("ssl") and fingerprint:
         run_p4_text(conn, "trust", "-i", fingerprint, check=False)
     try:
