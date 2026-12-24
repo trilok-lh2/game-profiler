@@ -8,11 +8,13 @@ certificate handling, which need a server.
 from __future__ import annotations
 
 import json
+import logging
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import svn_metrics as sv
 
@@ -100,6 +102,44 @@ class TestChurn(SvnRepoCase):
         self.assertEqual({f["path"] for f in recs["2"]["files"]}, {"src/a.py", "logo.bin"})
         self.assertEqual((recs["3"]["additions"], recs["3"]["deletions"]), (3, 1))
         self.assertEqual((recs["7"]["additions"], recs["7"]["deletions"]), (0, 5))
+
+    def test_dropped_connection_is_tried_again_and_a_checkout_continues(self) -> None:
+        real, calls = subprocess.run, []
+
+        def flaky(cmd, **kw):
+            calls.append(cmd[1])
+            if cmd[1] in ("log", "checkout") and calls.count(cmd[1]) <= 2:
+                return subprocess.CompletedProcess(cmd, 1, b"<half", b"svn: E120106: The server sent a truncated HTTP response body.")
+            return real(cmd, **kw)
+
+        dest = Path(self.tmp.name, "flaky")
+        with mock.patch.object(sv.subprocess, "run", flaky), mock.patch.object(sv, "RETRY_PAUSE", 0):
+            self.export()
+            sv.checkout_head(self.conn(), self.trunk, dest, logging.getLogger("t"), "HEAD")
+            self.assertEqual((calls.count("log"), calls.count("checkout")), (3, 3))
+            with self.assertRaises(sv.SvnError):  # a real error is not repeated
+                sv.run_svn(self.conn(), "list", self.trunk + "/nothing-here")
+            self.assertEqual(calls.count("list"), 1)
+        self.assertTrue(any(p.is_file() for p in dest.iterdir()))
+
+    def test_without_details_only_possible_merges_are_read(self) -> None:
+        real, asked = sv.run_svn, []
+
+        def spy(conn, *args, **kw):
+            if args[0] == "diff":
+                asked.append(args[args.index("-c") + 1])
+            return real(conn, *args, **kw)
+
+        with_details = self.export()
+        with mock.patch.object(sv, "run_svn", spy):
+            n, merges, recs = self.export(details=False)
+        self.assertEqual((n, merges), with_details[:2])
+        self.assertIn("6", asked)
+        self.assertLess(len(asked), n)
+        self.assertEqual(recs["2"]["message"], "add files\n\nmore")
+        self.assertNotIn("additions", recs["2"])
+        self.assertEqual(recs["2"]["files_changed"], len(recs["2"]["changed_files"]))
+        self.assertIn("added", {f["action"] for f in recs["2"]["changed_files"]})
 
     def test_mergeinfo_revision_is_a_merge_without_files(self) -> None:
         _, merges, recs = self.export()

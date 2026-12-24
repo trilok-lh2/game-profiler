@@ -1,6 +1,22 @@
 # Game Profiler
 
-Profiles game projects kept in **Subversion** or **Plastic SCM** (Unity Version Control). It uses fixed rules only, never an LLM, and its output holds numbers and metadata, never source code.
+Profiles game projects kept in **Subversion** or **Plastic SCM** (Unity Version Control). It uses fixed rules only, never an LLM, and its output holds numbers and metadata, never source code. Metadata includes commit messages.
+
+## In short
+
+Give it a project's address and it reports how much code the team wrote, how much came from elsewhere, and how many commits, people, merges and reviews the project has.
+
+1. It reads the commit log once: who, when and the full message of every commit.
+2. It downloads the latest version of the files and sorts every code file into handwritten, generated or third-party.
+3. It looks for signs of AI-written code.
+4. It writes one row per project to `summary.csv` and `summary.xlsx`, with the evidence next to it.
+
+Neither system calls anything a pull request. The closest numbers are:
+
+| | Subversion | Plastic |
+| --- | --- | --- |
+| `merge_count (SVN/Plastic merges)` | recorded merges | recorded merges |
+| `review_count (Plastic code reviews)` | empty, it has no reviews | code reviews |
 
 ## What it reports
 
@@ -10,10 +26,12 @@ Profiles game projects kept in **Subversion** or **Plastic SCM** (Unity Version 
 | --- | --- |
 | `total_loc` | Code and shader lines without blanks and comments. Always `handwritten_loc + generated_loc + third_party_loc` |
 | `handwritten_loc` | The project's own source: every code file the next two rules did not match. Can include AI-written code |
-| `generated_loc` | Generator headers and file names, engine build folders, minified files |
+| `generated_loc` | Generator headers and file names, engine build folders, files signed by a build tool (automake, Bison and similar), minified files |
 | `third_party_loc` | Code from outside the team, see [Third-party code](#third-party-code) |
 | `open_source_loc_pct` | Share of code under an open-source licence, computed as in codebase-profiler: package-manager folders, folders with a `LICENSE` / `COPYING` file (one in the top folder gives 100) and `SPDX` tags. It overlaps the line counts above, because it says how code is licensed and not who wrote it |
 | `commit_count` | All commits of the project on every branch, merges included |
+| `merge_count (SVN/Plastic merges)` | Merges recorded on any branch. Not the same as pull requests: bringing a branch up to date is a merge too, and work committed straight to trunk has none |
+| `review_count (Plastic code reviews)` | Code reviews of any status, Plastic's closest match to pull requests. Empty for Subversion, or with a warning when the server could not list them |
 | `contributor_count` | Different account names, without build and bot accounts |
 | `development_period` | First to last commit date |
 | `vibe_coded` | `Yes` or `No`: does some of the handwritten code look AI-written? |
@@ -34,26 +52,28 @@ Each file is checked in this order, and the first match decides:
 
 1. Subversion externals from another repository
 2. Folders such as `ThirdParty`, `vendor`, `external`, `node_modules`
-3. Folders of a known game provider (`DOTween`, `Wwise`) or general library (`googletest`, `sqlite`), with or without a version, and libraries dropped in as single files (`stb_image.h`, `sqlite3.c`)
+3. Folders of a known game provider (`DOTween`, `Wwise`) or general library (`googletest`, `sqlite`), with or without a version, and libraries dropped in as single files (`stb_image.h`, `sqlite3.c`). A number stuck to the name (`libpng15`) needs the same proof as the names below
 4. An Unreal engine checked in next to the game
 5. Unity Asset Store origin in the `.meta` file, or a package / plugin manifest naming an outside publisher
 6. Package-manager folders, and folders with an open-source licence file. (one that covers the project itself is ignored here)
-7. An asset provider's or well-known library author's copyright line, or a provider's own C# namespace (`DG.Tweening`, `Photon.Pun`), wherever the file is
-8. An `SPDX` tag, or an MIT, BSD, zlib, Apache, Boost or MPL licence at the top of the file
+7. An asset provider's or well-known library author's copyright line, or a provider's own C# namespace (`DG.Tweening`, `Photon.Pun`), wherever the file is. File names that a game may use too (`png.h`, `md5.h`, `getopt.c`) count only when the comments at the top say it is that library
+8. An `SPDX` tag, or an MIT, BSD, ISC, zlib, libpng, SGI, Apache, Boost or MPL licence or a MAME header at the top of the file
 
 The team's own code is protected by these rules:
 
 - A folder with a general library's name, or that of a technology teams often wrap (`OpenAL`, `PhysX`, `SDL2`), counts only when something else says it is the library: a version in its name, a holding folder such as `lib`, `Plugins` or `contrib` above it, or a licence, change log or `include` folder inside. The same goes for any library name below `Scripts` or `tests`.
-- Files whose copyright line names the team stay with the team, whatever licence they carry. The team is the owner named in the top folder's licence, and any name on the copyright lines of 10% or more of the other code.
+- Files whose copyright line names the team stay with the team, whatever licence they carry, also in a folder with a library's name when nobody else is named. The team is the owner named in the top folder's licence, and any name on the copyright lines of 10% or more of the other code.
 - A folder with its own licence is the game, not a library, when it holds over half of the project's code or the licence speaks about the game's own content (artwork, in-game text).
 - Licences and copyright count only in comments, so a credits screen in the code changes nothing.
 - C# files that declare the team's own namespace stay handwritten, even in a library's folder.
 - A licence or `SPDX` tag on over 30% of the remaining lines is the project's own.
+- A build tool counts as the author only when the file itself says so in an opening comment ("generated by automake", "made by GNU Bison"). "Created by" or "generated by" with any other name changes nothing. Helper files such as `missing` and `m4/*.m4` also need a `configure.ac` next to or above them. A build tool's file inside a known library folder is third-party.
+- Scaling filters that games often copy from each other (`hq2x`, `2xSaI`) stay handwritten without proof, and are listed for review.
 - Names a team may use for anything (`Plugins`, `SDK`, `Firebase`) never count.
 
 Folders that were left with the team for these reasons are listed under `review_folders` in `game_loc.json`. To add a library, edit `KNOWN_PACKAGE_DIRS` (game) or `GENERAL_LIBRARY_DIRS` in `game_metrics.py`, in lower case.
 
-The evidence behind each number is in `projects/<name>/`: `game_loc.json` (which rule matched how many lines), `game_history.json` (people and dates), `ai_evidence.json` (rules, paths and commit ids) and `commits.jsonl` (line counts per commit).
+The evidence behind each number is in `projects/<name>/`: `game_loc.json` (which rule matched how many lines), `game_history.json` (people and dates), `ai_evidence.json` (rules, paths and commit ids) and `commits.jsonl` (one JSON object per commit: number, author, date, full message and, for Subversion, the files it changed).
 
 ## Start it
 
@@ -68,7 +88,7 @@ Nothing has to be installed first. Pick one:
 
 **In Docker:** the image holds every tool (the Plastic client only on Intel/AMD computers). If Docker is missing, you are asked before it is installed. With Docker in place, `docker compose up -d --build` does the same.
 
-**Newest commits to read in detail** on the page (default 1000) sets how many commits get lines added and removed; every other number always covers the whole history. On the command line it is `EXTRACT_COMMIT_DETAIL_LIMIT`.
+**Lines added and removed per commit** are not read, because neither system's log has them: each commit would need its own slow request. On the command line, `EXTRACT_COMMIT_DETAIL_LIMIT=<number>` reads them for that many of the newest commits (default 0 = none; it used to mean all). They go into `commits.jsonl` and feed one history signal of the AI check, a sudden jump in output. For Plastic they also bring the files each commit changed, which its commit list lacks and the AI check otherwise does without.
 
 From the command line:
 
@@ -92,6 +112,7 @@ PLASTIC_PASSWORD=... python game_profiler.py --plastic-server host:8087 --plasti
 - Plastic has been tested on a live 11.0.16 server with a username and password, on small projects. Unity's cloud and other logins (LDAP, single sign-on) are untested.
 - Subversion has been tested on local repositories and one public `https` project without a login, not yet `svn://` or with a login.
 - The style and history limits are provisional. They were checked on two games from before AI tools (both No), not yet on projects known to be AI-written.
+- Pictures and 3D models saved as source code (long lists of numbers) are still counted as handwritten.
 - Third-party code with none of these marks is counted as handwritten.
 
 ## Files

@@ -492,6 +492,7 @@ def analyse(
     blame: Callable[[str], list[int]],
     ignore_text: str = "",
     log: logging.Logger | None = None,
+    tick: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, Any]:
     """Judge every handwritten file and return the totals.
 
@@ -583,7 +584,7 @@ def analyse(
 
     recent = [f for p, f in files.items() if p not in old_files]
     chosen = _blame_targets(recent, must=(touched | headers | set(leftovers)))
-    blamed, failed, skipped = _run_blame(chosen, sources, blame, log)
+    blamed, failed, skipped = _run_blame(chosen, sources, blame, log, tick)
 
     chunks: list[Chunk] = []
     for path, item in sorted(files.items()):
@@ -672,7 +673,8 @@ def _blame_targets(files: list[game_metrics.CodeFile], must: set[str]) -> list[s
 
 
 def _run_blame(
-    paths: list[str], sources: dict[str, Source], blame: Callable[[str], list[int]], log: logging.Logger | None
+    paths: list[str], sources: dict[str, Source], blame: Callable[[str], list[int]], log: logging.Logger | None,
+    tick: Callable[[int, int, str], None] | None = None,
 ) -> tuple[dict[str, list[int]], int, int]:
     """``({path: commit id per line}, failed, skipped)``. A result that does not fit the file is not used."""
     todo = paths[:BLAME_MAX_FILES]
@@ -688,7 +690,9 @@ def _run_blame(
 
     with ThreadPoolExecutor(BLAME_WORKERS) as pool:
         futures = [(p, pool.submit(one, p)) for p in todo]
-        for n, (path, future) in enumerate(futures, 1):
+        for n, (path, future) in enumerate(futures):
+            if tick is not None:
+                tick(n, len(todo), "files")
             try:
                 ids = future.result()
             except Exception as exc:  # noqa: BLE001 - one unreadable file must not stop the repository
@@ -703,8 +707,6 @@ def _run_blame(
             else:
                 want = len(sources[path].lines)
                 out[path] = (ids + ids[-1:])[:want] if len(ids) < want else ids[:want]
-            if log is not None and n % 500 == 0:
-                log.info("blame: %s of %s files", f"{n:,}", f"{len(todo):,}")
     if log is not None and (failed or late or skipped):
         log.warning("blame: %s files failed, %s not reached (time or file limit); they are judged whole",
                     failed, late + skipped)

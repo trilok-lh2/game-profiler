@@ -19,6 +19,9 @@ HEADER_NOTES = {
     "See vibe_reason for what and how much. No does not prove that a person wrote it. Projects whose last commit is before 2024 are not checked.",
     "open_source_loc_pct": "Share of code under an open-source licence (licence files, SPDX tags, package-manager folders). "
     "A licence in the project's top folder gives 100. Overlaps the line counts: it says how code is licensed, not who wrote it.",
+    "merge_count (SVN/Plastic merges)": "Recorded merges on any branch. Not the same as pull requests: bringing a branch up to "
+    "date is a merge too, and work committed straight to trunk has none.",
+    "review_count (Plastic code reviews)": "Plastic's closest match to pull requests. Empty for Subversion, which has no reviews.",
     "handwritten_loc": "The project's own source. Can include AI-written code.",
 }
 _FORMULA_START = ("=", "+", "-", "@")

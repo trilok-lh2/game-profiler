@@ -18,6 +18,7 @@ from typing import Any, Callable
 
 import plastic_metrics
 import svn_metrics
+from progress import Steps
 
 _OUTSIDE = "\0outside/"  # a history path that is not in the measured tree; never equal to a real path
 
@@ -38,6 +39,16 @@ class GameSource:
     external_dirs: list[str] = field(default_factory=list)
     ignore_text: str = ""
     warnings: list[str] = field(default_factory=list)
+    reviews: int | None = None  # Plastic code reviews; None where there are none to count (Subversion) or they are unreadable
+
+
+def _downloaded(tree: Path, total: int) -> Callable[[], str]:
+    """Status of a download: files on disk now, of the number the server listed (0 = unknown)."""
+    def status() -> str:
+        files, size = svn_metrics.tree_stats(tree)
+        of = f" of {total:,}" if total >= files else ""
+        return f"{files:,}{of} files, {size / 1_048_576:,.1f} MB"
+    return status
 
 
 def _attach_files(commits: list[dict[str, Any]], churn_path: Path) -> None:
@@ -46,7 +57,7 @@ def _attach_files(commits: list[dict[str, Any]], churn_path: Path) -> None:
     with churn_path.open(encoding="utf-8") as fh:
         for line in fh:
             row = json.loads(line)
-            files[int(row["sha"])] = [f["path"].lstrip("/") for f in row["files"]]
+            files[int(row["sha"])] = [f["path"].lstrip("/") for f in row.get("files") or []]
     for c in commits:
         c.setdefault("files", files.get(c["change"], []))
 
@@ -83,7 +94,7 @@ def tree_path_mapper(below: str) -> Callable[[str], str]:
 
 def read_svn(
     conn: svn_metrics.SvnConn, info: dict[str, Any], scratch: Path, churn_path: Path, *,
-    is_bot: Callable[[str, str], bool], max_commits: int, timeout: int, log: logging.Logger,
+    is_bot: Callable[[str, str], bool], max_commits: int, timeout: int, log: logging.Logger, steps: Steps,
     write_json: Callable[[Path, Any], None],
 ) -> GameSource:
     url = str(info.get("url") or "")
@@ -112,7 +123,7 @@ def read_svn(
                                 f"everything is measured as of r{rev}")
     pin = str(rev)
 
-    log.info("svn %s: reading history of %s at r%s", tree_url, history_url, pin)
+    log.info("svn %s: reading the history of %s at r%s", tree_url, history_url, pin)
     # /branches and /tags next to a trunk make every branch part of the project's history.
     history_info = {**server, "relative": "^/" + project}
     changes = list(svn_metrics.iter_revisions(conn, history_url, history_info, timeout=timeout, rev=pin))
@@ -120,19 +131,24 @@ def read_svn(
     if below and svn_metrics.below_branch(below):
         # Only part of a branch is measured, e.g. trunk/GameA: other projects' commits are not this project's.
         changes = [c for c in changes if any(not to_tree_path(p["path"]).startswith(_OUTSIDE) for p in c["paths"])]
+    steps.start(2, f"Reading the lines changed in the newest {max_commits:,} commits" if max_commits > 0
+                else "Saving commit messages and finding merges")
     _, merges = svn_metrics.export_commits_jsonl(
         conn, history_url, churn_path, changes=changes, is_bot=is_bot, max_commits=max_commits, timeout=timeout,
-        log=log, write_json=write_json, rev=pin,
+        log=log, write_json=write_json, rev=pin, details=max_commits > 0, tick=steps.tick,
     )
     commits = [{**{k: c[k] for k in ("change", "user", "date", "desc")},
                 "files": [p["path"] for p in c["paths"] if p["kind"] != "dir" and p["action"] != "D"]} for c in changes]
 
+    steps.start(3, "Listing the project's files")
     last_change = svn_metrics.list_versioned(conn, tree_url, pin)
     versioned = set(last_change)
     if local:
+        steps.start(4, "Checking the local working copy")
         _check_local(tree, versioned, warnings)
     else:
         tree = scratch
+        steps.start(4, "Downloading the files", _downloaded(tree, len(versioned)))
         svn_metrics.checkout_head(conn, tree_url, tree, log, pin)
     found_externals = svn_metrics.externals(conn, tree_url, pin, root, copy=tree)
     ignore_text = svn_metrics.ignore_patterns(conn, tree_url, pin, copy=tree)
@@ -181,7 +197,7 @@ def read_svn(
 
     return GameSource(
         tree=tree, scratch=not local, tree_source="local working copy" if local else "exported revision",
-        branch=tree_info["relative"], revision=rev, commits=commits, merges=len(merges), last_change=last_change,
+        branch=tree_info["relative"], revision=rev, commits=commits, merges=sum(m["kind"] == "merge" for m in merges), last_change=last_change,
         blame=blame, to_tree_path=to_tree_path, versioned=versioned if local else None, external_dirs=external_dirs,
         ignore_text=ignore_text, warnings=warnings,
     )
@@ -189,7 +205,7 @@ def read_svn(
 
 def read_plastic(
     conn: plastic_metrics.PlasticConn, info: dict[str, Any], scratch: Path, churn_path: Path, *,
-    is_bot: Callable[[str, str], bool], max_commits: int, timeout: int, log: logging.Logger,
+    is_bot: Callable[[str, str], bool], max_commits: int, timeout: int, log: logging.Logger, steps: Steps,
     write_json: Callable[[Path, Any], None],
 ) -> GameSource:
     repo = str(info.get("repo") or "")
@@ -202,13 +218,22 @@ def read_plastic(
     if not on_main:
         raise plastic_metrics.PlasticError(f"{repo} has no changesets on its main branch {branch}")
     head = max(on_main)
+    steps.start(2, f"Reading the lines changed in the newest {max_commits:,} commits" if max_commits > 0
+                else "Saving commit messages and finding merges")
     _, merges = plastic_metrics.export_commits_jsonl(
         conn, repo, churn_path, changes=changes, merges=plastic_metrics.merge_destinations(conn, repo), is_bot=is_bot,
-        max_commits=max_commits, timeout=timeout, log=log, write_json=write_json,
+        max_commits=max_commits, timeout=timeout, log=log, write_json=write_json, details=max_commits > 0,
+        tick=steps.tick,
     )
     commits = [{k: c[k] for k in ("change", "user", "date", "desc")} for c in changes]
+    reviews: int | None = None
+    try:
+        reviews = plastic_metrics.review_count(conn, repo)
+    except (plastic_metrics.PlasticError, subprocess.TimeoutExpired):
+        warnings.append("the server's code reviews could not be read, so their count is left empty")
     _attach_files(commits, churn_path)
 
+    steps.start(3, "Listing the project's files")
     listed = True
     try:
         last_change = plastic_metrics.list_versioned(conn, repo, head)
@@ -217,11 +242,13 @@ def read_plastic(
     if not last_change:
         listed = False
         last_change = _last_change_from_history(commits, lambda p: p)
-        warnings.append("the server's file list could not be read; last changes come from the commit history")
+        warnings.append("the server's file list could not be read; " + (
+            "last changes come from the commit history" if last_change else "when files last changed is only known where blame ran"))
 
     local = bool(info.get("local_root") or info.get("local_dirs"))
     versioned: set[str] | None = None
     if local:
+        steps.start(4, "Checking the local workspace")
         tree = plastic_metrics.resolve_local_tree(repo, info.get("local_root"), info.get("local_dirs"))
         if listed:
             versioned = set(last_change)
@@ -229,9 +256,11 @@ def read_plastic(
         warnings.append("the local workspace is not compared with the server; it must be up to date with the main branch")
     else:
         tree = scratch
+        steps.start(4, "Downloading the files", _downloaded(tree, len(last_change) if listed else 0))
         plastic_metrics.sync_working_tree(conn, repo, tree, log, changeset=head)
     return GameSource(
         tree=tree, scratch=not local, tree_source="local workspace" if local else "downloaded changeset",
         branch=branch, revision=head, commits=commits, merges=len(merges), last_change=last_change,
         blame=lambda path: plastic_metrics.blame(conn, repo, path, head), versioned=versioned, warnings=warnings,
+        reviews=reviews,
     )

@@ -93,6 +93,8 @@ class TestSvnGame(unittest.TestCase):
         got = {k: row[k] for k in ("total_loc", "handwritten_loc", "generated_loc", "third_party_loc")}
         self.assertEqual(got, {"total_loc": "9", "handwritten_loc": "5", "generated_loc": "1", "third_party_loc": "3"})
         self.assertEqual(row["commit_count"], "5")  # r1, r3, r4, r5, r6: every branch, not the other project
+        self.assertEqual(row[gp.MERGE_COLUMN], "1")  # r6; the branch creation r4 is not a merge
+        self.assertEqual(row[gp.REVIEW_COLUMN], "")  # Subversion has no code reviews
         self.assertEqual(row["contributor_count"], "3")  # alice, asha, ravi; not jenkins
         # The two merged lines belong to the signed branch commit, not to the merge.
         self.assertEqual((row["vibe_coded"], row["vibe_reason"]),
@@ -238,6 +240,10 @@ if a[0] == "find" and a[1] == "changeset":
         sys.stdout.write(FS.join(v[f] for f in fields) + RS)
 elif a[0] == "find" and a[1] == "merge":
     sys.stdout.write("3" + RS)
+elif a[0] == "find" and a[1] == "review":
+    if os.environ.get("CM_NO_REVIEWS"): sys.exit("unknown object")
+    assert "on repository 'game@localhost:8087'" in a, a
+    sys.stdout.write("7" + RS + "8" + RS)
 elif a[0] == "diff":
     n = int(a[1].split(":")[1].split("@")[0])
     rows = {1: [("A", "F", "10", "-1", '"/Assets/Hero.cs"', '""')], 2: [("C", "F", "12", "10", '"/Assets/Hero.cs"', '""')]}.get(n, [])
@@ -290,7 +296,16 @@ class TestPlasticGame(unittest.TestCase):
         self.assertIn("(1 of 3 handwritten lines)", row["vibe_reason"])
 
     def test_download(self) -> None:
-        self.check(self.run_plastic()[0])
+        row, _ = self.run_plastic()
+        self.check(row)
+        self.assertEqual((row[gp.MERGE_COLUMN], row[gp.REVIEW_COLUMN]), ("1", "2"))
+
+    def test_unreadable_reviews_are_left_empty(self) -> None:
+        row, detail = self.run_plastic(env={"CM_NO_REVIEWS": "1"})
+        self.check(row)
+        self.assertEqual(row[gp.REVIEW_COLUMN], "")  # not 0: nobody knows the number
+        self.assertIn("code reviews could not be read", row["warnings"])
+        self.assertIsNone(detail["game_history.json"]["code_reviews"])
 
     def test_projects_starting_together_share_one_login(self) -> None:
         logins = []

@@ -49,7 +49,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY game_profiler.py game_ui.py game_metrics.py game_sources.py ai_evidence.py svn_metrics.py plastic_metrics.py summary_xlsx.py LH2-DataLabs.svg ./
+COPY game_profiler.py game_ui.py game_metrics.py game_sources.py ai_evidence.py svn_metrics.py plastic_metrics.py progress.py summary_xlsx.py LH2-DataLabs.svg ./
 
 RUN mkdir -p /app/outputs/raw-extracts /data/svn-workingcopies /data/plastic-workspaces
 

@@ -187,6 +187,11 @@ def merge_destinations(conn: PlasticConn, repo: str, timeout: int = 900) -> set[
     return out
 
 
+def review_count(conn: PlasticConn, repo: str, timeout: int = 900) -> int:
+    """Code reviews of the repository, whatever their status. Raises when the server cannot list them."""
+    return sum(1 for (number,) in find_records(conn, "review", repo, ["id"], timeout=timeout) if number.strip())
+
+
 def main_branch(conn: PlasticConn, repo: str) -> str:
     """The branch of changeset 0: the repository's main branch (``main`` or ``/main``)."""
     for (branch,) in find_records(conn, "changeset", repo, ["branch"], where="changesetid = 0"):
@@ -241,14 +246,15 @@ def changeset_items(conn: PlasticConn, repo: str, cs: int) -> list[dict[str, Any
 def export_commits_jsonl(
     conn: PlasticConn, repo: str, out_path: Path, *, changes: list[dict[str, Any]], merges: set[int],
     is_bot: Callable[[str, str], bool], max_commits: int = 0, timeout: int = 1800,
-    log: logging.Logger | None = None, write_json: Callable[[Path, Any], None] | None = None,
+    log: logging.Logger | None = None, write_json: Callable[[Path, Any], None] | None = None, details: bool = True,
+    tick: Callable[[int, int, str], None] | None = None,
 ) -> tuple[int, list[dict[str, str]]]:
-    """Per-changeset file churn as JSONL.
+    """One JSON object per changeset, with its full message and, with ``details``, its file churn.
 
     Returns ``(records written, merge changesets)``. ``changes`` is newest first; past ``max_commits``
     only the newest changesets get per-file churn.
     """
-    capped = bool(max_commits and len(changes) > max_commits)
+    capped = bool(details and max_commits and len(changes) > max_commits)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     budget = {"left": PLASTIC_LINES_LIMIT, "skipped": 0, "unreadable": 0, "diff_failed": 0}
     merge_rows: list[dict[str, str]] = []
@@ -296,15 +302,15 @@ def export_commits_jsonl(
         for i, c in enumerate(changes):
             if time.monotonic() > deadline:
                 raise subprocess.TimeoutExpired("cm diff", timeout)
-            if log is not None and i and i % 500 == 0:
-                log.info("plastic %s: described %s of %s changesets", repo, f"{i:,}", f"{len(changes):,}")
+            if tick is not None:
+                tick(i, len(changes), "commits")
             name, email = identity(c["user"])
             is_merge = c["change"] in merges
             if is_merge:
                 merge_rows.append({"sha": str(c["change"]), "date": c["date"], "author": name,
                                    "subject": c["subject"], "kind": "merge"})
             files: list[dict[str, Any]] = []
-            if not is_merge and (not capped or i < max_commits):
+            if details and not is_merge and (not capped or i < max_commits):
                 try:
                     items = changeset_items(conn, repo, c["change"])
                 except PlasticError:
@@ -316,11 +322,14 @@ def export_commits_jsonl(
                     add, dele = fut.result()
                     files.append({"path": it["path"], "additions": add, "deletions": dele})
                 files.sort(key=lambda x: x["path"])
-            fh.write(json.dumps({
+            record = {
                 "sha": str(c["change"]), "author_name": name, "author_email": email, "author_date": c["date"],
-                "subject": c["subject"], "is_bot": bool(is_bot(name, email)), "files": files,
-                "additions": sum(f["additions"] for f in files), "deletions": sum(f["deletions"] for f in files),
-            }, ensure_ascii=False) + "\n")
+                "subject": c["subject"], "message": c["desc"], "is_bot": bool(is_bot(name, email)),
+            }
+            if details:
+                record.update(files=files, additions=sum(f["additions"] for f in files),
+                              deletions=sum(f["deletions"] for f in files))
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
             count += 1
 
     meta = {
