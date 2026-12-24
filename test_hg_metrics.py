@@ -203,6 +203,31 @@ def record(work: Path) -> dict:
 # --------------------------------------------------------------------------- without Mercurial
 
 
+@unittest.skipIf(os.name == "nt", "names that are not UTF-8 exist only outside Windows")
+class LegacyNameTests(unittest.TestCase):
+    """Names a repository made on Windows stores in Windows-1252, as hg archive leaves them on disk."""
+
+    def test_raw_and_replaced_names_are_renamed(self) -> None:
+        names = [hgm.fs_decode(b"Skripte f\xfcr Spieler/Gr\xf6\xdfe.cs"), hgm.fs_decode(b"Skripte f\xfcr Spieler/B.cs"),
+                 hgm.fs_decode(b".hglf/Art/Bild \xe4.psd"), "Ok/Plain.cs"]
+        self.assertEqual(names[:3], ["Skripte für Spieler/Größe.cs", "Skripte für Spieler/B.cs", ".hglf/Art/Bild ä.psd"])
+        self.assertEqual(hgm.fs_encode(names[0]), b"Skripte f\xfcr Spieler/Gr\xf6\xdfe.cs")
+        for lossy in (False, True):  # the raw bytes; or U+FFFD, as a Windows folder mounted into Docker stores them
+            with self.subTest(lossy=lossy), tempfile.TemporaryDirectory() as d:
+                def disk(raw: bytes) -> bytes:
+                    return raw.decode("utf-8", "replace").encode() if lossy else raw
+                base = os.fsencode(d)
+                for raw in (b"Skripte f\xfcr Spieler/Gr\xf6\xdfe.cs", b"Skripte f\xfcr Spieler/B.cs", b"Art/Bild \xe4.psd",
+                            b"Ok/Plain.cs"):
+                    path = os.path.join(base, disk(raw))
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    open(path, "wb").close()
+                self.assertEqual(hgm._rename_legacy_names(Path(d), names), 3)  # the folder, Größe.cs and the largefile
+                found = sorted(str(p.relative_to(d)).replace(os.sep, "/") for p in Path(d).rglob("*") if p.is_file())
+                self.assertEqual(found, ["Art/Bild ä.psd", "Ok/Plain.cs", "Skripte für Spieler/B.cs", "Skripte für Spieler/Größe.cs"])
+
+
+
 class GuardTests(unittest.TestCase):
     def setUp(self) -> None:
         self.base = ["--noninteractive", "-R", "view"]
@@ -321,7 +346,8 @@ class UnityEndToEndTests(unittest.TestCase):
         rec = json.loads((self.project(run) / "hg_source.json").read_text(encoding="utf-8"))
         n = self.nodes
         self.assertEqual(rec["pin"], {"rev": 10, "node": n["r10"]})  # the tip; r10 itself is secret, so not counted
-        self.assertEqual(rec["lines"], {"branch": "default", "rev": 9, "node": n["r9"], "closed": False})
+        self.assertEqual(rec["lines"], {"branch": "default", "rev": 9, "node": n["r9"], "closed": False,
+                                        "bookmarks": ["release"], "chosen_by": "only head"})
         self.assertEqual(rec["heads"], [n["r6"], n["r8"], n["r9"]])  # every head of the history, the closed spike too
         self.assertEqual((rec["commits"], rec["secret_left_out"], rec["view"]), (10, 1, "link"))
         self.assertEqual(rec["repo_check"], {"changed_files": 0, "pinned_still_valid": True})
@@ -470,7 +496,8 @@ class ReaderTests(unittest.TestCase):
         source = read(self.repo, self.d, rev=self.nodes["r4"][:8])
         try:
             rec = record(self.d)
-            self.assertEqual(rec["lines"], {"branch": "default", "rev": 4, "node": self.nodes["r4"], "closed": False})
+            self.assertEqual(rec["lines"], {"branch": "default", "rev": 4, "node": self.nodes["r4"], "closed": False,
+                                            "bookmarks": [], "chosen_by": "commit given"})
             # Ancestors of r4 (r0, r1, r2, r4) and, by date, r3 on dev (2023-04-01, before r4's 2023-05-01).
             self.assertEqual(sorted(c["change"] for c in source.commits), [0, 1, 2, 3, 4])
             self.assertEqual(rec["heads"], [self.nodes["r3"], self.nodes["r4"]])
@@ -523,15 +550,75 @@ class ReaderTests(unittest.TestCase):
         source = read(self.repo, self.d)
         try:
             self.assertEqual(source.revision, 11)  # the newest open head
-            self.assertIn(f"branch default has 2 open heads; the newest, {other[:12]} (r11), is measured; the others: "
-                          f"{self.nodes['r9'][:12]}", source.warnings)
+            self.assertIn(f"branch default has 2 open heads; the newest, as no @, main, master, trunk or default bookmark "
+                          f"marks one, {other[:12]} (r11), is measured; the others: {self.nodes['r9'][:12]} (release)",
+                          source.warnings)
+            self.assertEqual(record(self.d)["lines"]["chosen_by"], "newest head")
+        finally:
+            source.cleanup()
+        # The other head picked (as in the UI): a head keeps the whole history, with no date rule.
+        source = read(self.repo, self.d / "picked", rev=self.nodes["r9"])
+        try:
+            self.assertEqual(source.revision, 9)
+            self.assertEqual(sorted(c["change"] for c in source.commits), [*range(10), 11])
+            rec = record(self.d / "picked")
+            self.assertEqual((rec["history_rule"], rec["lines"]["chosen_by"]), ("every commit up to the pin", "head given"))
+            self.assertFalse(any("recorded date" in w for w in source.warnings))
+            self.assertIn(f"branch default has 2 open heads; the one given, {self.nodes['r9'][:12]} (r9), is measured; "
+                          f"the others: {other[:12]}", source.warnings)
         finally:
             source.cleanup()
         hg(self.repo, "bookmark", "-q", "-r", self.nodes["r9"], "@")
         source = read(self.repo, self.d / "marked")
         try:
             self.assertEqual(source.revision, 9)
-            self.assertTrue(any("the one with the @ bookmark" in w for w in source.warnings))
+            self.assertTrue(any("the one with the bookmark @" in w for w in source.warnings))
+        finally:
+            source.cleanup()
+
+    def test_a_converted_git_repository_measures_master_not_gh_pages(self) -> None:
+        repo = self.d / "converted"
+        repo.mkdir()
+        hg(repo, "init")
+        write(repo, "Source/Game.cs", "public class Game\n{\n    int score;\n}\n")
+        master = commit(repo, "game", ALICE, "2023-01-01")
+        hg(repo, "bookmark", "-q", "master")
+        hg(repo, "update", "-q", "null")
+        write(repo, "site/app.js", "".join(f"var a{i} = {i};\n" for i in range(50)))
+        pages = commit(repo, "website", BOT, "2023-06-01")  # newer, on default too: a second head
+        hg(repo, "bookmark", "-q", "gh-pages")
+        source = read(repo, self.d / "auto")
+        try:
+            self.assertEqual(source.revision, 0)
+            self.assertTrue((source.tree / "Source/Game.cs").is_file())
+            self.assertFalse((source.tree / "site").exists())
+            self.assertEqual(record(self.d / "auto")["lines"]["chosen_by"], "bookmark master")
+            self.assertIn(f"branch default has 2 open heads; the one with the bookmark master, {master[:12]} (r0), is "
+                          f"measured; the others: {pages[:12]} (gh-pages)", source.warnings)
+        finally:
+            source.cleanup()
+        source = read(repo, self.d / "pages", branch="gh-pages")  # --hg-branch takes a bookmark too
+        try:
+            self.assertEqual(source.revision, 1)
+            self.assertEqual(record(self.d / "pages")["lines"]["chosen_by"], "bookmark gh-pages given")
+            self.assertEqual(source.warnings, [])
+        finally:
+            source.cleanup()
+
+    def test_dates_are_utc(self) -> None:
+        repo = self.d / "zones"
+        repo.mkdir()
+        hg(repo, "init")
+        for i, day in enumerate(["2023-01-01 00:30 +0900", "2023-03-01 23:30 -0800"]):  # Tokyo, then California
+            write(repo, "f.cs", f"int f{i};\n")
+            hg(repo, "commit", "-q", "-A", "-m", f"c{i}", user=ALICE, date=day)
+        source = read(repo, self.d)
+        try:
+            self.assertEqual([c["date"] for c in source.commits], ["2023-03-02T07:30:00+00:00", "2022-12-31T15:30:00+00:00"])
+            summary = game_metrics.history_summary(source.commits, gp.is_bot_author)
+            self.assertEqual(summary["development_period"], "2022-12-31 to 2023-03-02")
+            rows = [json.loads(x) for x in (self.d / "p" / "commits.jsonl").read_text().splitlines()]
+            self.assertEqual([r["author_date"] for r in rows], ["2023-03-02T07:30:00+00:00", "2022-12-31T15:30:00+00:00"])
         finally:
             source.cleanup()
 
@@ -569,6 +656,40 @@ class ReaderTests(unittest.TestCase):
             self.assertEqual({f["path"] for r in rows for f in r["files"]}, {special})
         finally:
             source.cleanup()
+
+    @unittest.skipIf(os.name == "nt", "names that are not UTF-8 exist only outside Windows")
+    def test_names_stored_by_mercurial_on_windows(self) -> None:
+        # Mercurial on Windows stores names in the ANSI code page: "für" and "Größe" as Windows-1252 bytes.
+        repo = self.d / "windows-made"
+        repo.mkdir()
+        hg(repo, "init")
+        folder = os.path.join(os.fsencode(repo), b"Skripte f\xfcr Spieler")
+        os.makedirs(folder)
+        raw_file = os.path.join(folder, b"Gr\xf6\xdfe.cs")
+        with open(raw_file, "wb") as f:
+            f.write(b"public class G\n{\n    int x;\n}\n")
+        write(repo, "Assets/Ok.cs", "int ok;\n")
+        commit(repo, "c0", ALICE, "2023-01-01")
+        with open(raw_file, "wb") as f:
+            f.write(b"public class G\n{\n    int y;\n}\n")
+        commit(repo, "c1", BOB_WORK, "2023-01-02")
+        name = "Skripte für Spieler/Größe.cs"
+        source = read(repo, self.d)
+        try:
+            self.assertTrue((source.tree / name).is_file())
+            self.assertEqual(source.last_change[name]["change"], 1)
+            self.assertEqual(source.blame(name), [0, 0, 1, 0])
+            self.assertIn("2 file or folder names are not UTF-8 (the repository was probably made on Windows): they are "
+                          "read as Windows-1252, so a letter in them may be shown wrongly", source.warnings)
+            rows = [json.loads(x) for x in (self.d / "p" / "commits.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(sorted(sorted(f["path"] for f in r["files"]) for r in rows), [["Assets/Ok.cs", name], [name]])
+        finally:
+            source.cleanup()
+        proc = run_cli(self.d / "out", "--hg-repo", str(repo))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        _, table = result(self.d / "out")
+        self.assertEqual({k: table[0][k] for k in ("total_loc", "commit_count", "contributor_count", "error")},
+                         {"total_loc": "5", "commit_count": "2", "contributor_count": "2", "error": ""})
 
     def test_a_commit_dated_1970(self) -> None:
         repo = self.d / "epoch"

@@ -1351,7 +1351,8 @@ def main() -> int:
                         "it is read through a temporary view, its working copy is never read, and nothing is downloaded")
     parser.add_argument("--hg-root", default="", help="Profile every Mercurial repository right below this folder")
     parser.add_argument("--hg-branch", action="append", default=[], metavar="[DIR=]NAME",
-                        help="Branch whose newest head is measured (default: default)")
+                        help="Branch or bookmark whose files are measured (default: default). Of several open heads, the "
+                        "one with the @ bookmark, then main, master, trunk or default, else the newest, with a warning")
     parser.add_argument("--hg-rev", action="append", default=[], metavar="[DIR=]REV",
                         help="Measure the files of this commit (hash, revision number, tag or bookmark); its full hash is "
                         "saved in hg_source.json")

@@ -32,6 +32,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
@@ -76,13 +77,76 @@ def hg_env() -> dict[str, str]:
     return env
 
 
+# Elsewhere than Windows, names hg stores that are not UTF-8 (a repository made on Windows stores them in its ANSI
+# code page): decoded name -> the bytes hg stores, so that commands still name the file as hg knows it.
+_RAW_NAMES: dict[str, bytes] = {}
+
+
+def _decode_part(part: bytes) -> str:
+    try:
+        return part.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    try:
+        return part.decode("cp1252")  # Western Windows, the usual source of such names
+    except UnicodeDecodeError:
+        return part.decode("latin-1")  # the five bytes cp1252 leaves undefined
+
+
 def fs_decode(raw: bytes) -> str:
-    """A file name from hg's output, decoded the way hg writes it to disk."""
-    return raw.decode("mbcs", "replace") if os.name == "nt" else os.fsdecode(raw)
+    """A file name from hg's output. On Windows decoded the way hg writes it to disk (the ANSI code page). Elsewhere
+    UTF-8; a part that is not UTF-8 is read as Windows-1252, and ``export`` renames it the same way in the tree."""
+    if os.name == "nt":
+        return raw.decode("mbcs", "replace")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        name = "/".join(_decode_part(part) for part in raw.split(b"/"))
+        _RAW_NAMES[name] = raw
+        return name
 
 
 def fs_encode(name: str) -> bytes:
-    return name.encode("mbcs", "replace") if os.name == "nt" else os.fsencode(name)
+    """The bytes hg stores for a name ``fs_decode`` gave."""
+    if os.name == "nt":
+        return name.encode("mbcs", "replace")
+    return _RAW_NAMES.get(name) or name.encode("utf-8", "surrogateescape")
+
+
+def hg_arg(name: str) -> str:
+    """A file name as a command-line argument that reaches hg as the bytes it stores."""
+    return name if os.name == "nt" else os.fsdecode(fs_encode(name))
+
+
+def _rename_legacy_names(tree: Path, names: Iterable[str]) -> int:
+    """Give what ``hg archive`` wrote under names that are not UTF-8 the names ``fs_decode`` gave (only in our own export
+    folder). On disk such a name is the raw bytes, or, on a file system that takes UTF-8 only (a Windows folder mounted
+    into Docker), the bytes with U+FFFD for each one it could not read. Returns how many files and folders were renamed."""
+    if os.name == "nt":
+        return 0
+    count, done = 0, set()
+    for name in names:
+        raw = _RAW_NAMES.get(name)
+        if raw is None:
+            continue
+        if raw.startswith(b".hglf/"):
+            raw = raw[len(b".hglf/"):]  # a largefile is exported under its own name
+        here = os.fsencode(tree)
+        for part in raw.split(b"/"):
+            good = _decode_part(part).encode("utf-8")
+            target = os.path.join(here, good)
+            if good != part and target not in done:
+                found = [c for c in (os.path.join(here, part), os.path.join(here, part.decode("utf-8", "replace").encode()))
+                         if c != target and os.path.lexists(c)]
+                if found:
+                    if os.path.lexists(target):
+                        raise HgError(f"two names in {os.fsdecode(here)!r} differ only in their encoding "
+                                      f"({_decode_part(part)!r}); rename one of them in the repository")
+                    os.rename(found[0], target)
+                    count += 1
+                done.add(target)
+            here = target
+    return count
 
 
 def _text(raw: bytes) -> str:
@@ -226,7 +290,7 @@ def open_repo(repo: Path, work: Path, log: logging.Logger | None = None) -> HgRe
     source = hgdir
     if {"shared", "relshared"} & set(requires):
         raw = (hgdir / "sharedpath").read_bytes().strip()
-        target = Path(fs_decode(raw))
+        target = Path(raw.decode("mbcs") if os.name == "nt" else os.fsdecode(raw))
         source = (target if target.is_absolute() else hgdir / target).resolve()
         source_requires = _lines(source / "requires")
     else:
@@ -388,7 +452,7 @@ class Commit:
     p2: int
     branch: str
     when: int  # unix time; 0 for a commit without a real date
-    date: str  # ISO 8601, "" without a real date
+    date: str  # ISO 8601 in UTC, as the other systems give it; "" without a real date
     author: str
     closes: bool
     files: list[str]  # added and modified, as hg names them (largefiles as .hglf/...)
@@ -408,8 +472,7 @@ def tip(h: HgRepo) -> tuple[int, str]:
 
 def read_commits(h: HgRepo, revset: str, timeout: float) -> list[Commit]:
     """Every visible commit of ``revset``, oldest first. Hidden (obsolete) commits are not visible."""
-    fields = ["{rev}", "{node}", "{phase}", "{p1rev}", "{p2rev}", "{branch}", "{date|hgdate}", "{date|rfc3339date}",
-              "{author}", "{get(extras, 'close')}", "{join(file_adds, '" + LIST + "')}",
+    fields = ["{rev}", "{node}", "{phase}", "{p1rev}", "{p2rev}", "{branch}", "{date|hgdate}", "{author}", "{get(extras, 'close')}", "{join(file_adds, '" + LIST + "')}",
               "{join(file_mods, '" + LIST + "')}", "{join(lfs_files, '" + LIST + "')}" if h.lfs else "",
               "{join(bookmarks, '" + LIST + "')}", "{desc}"]
     out = run_hg(h, "log", "-r", revset, "-T", SEP.join(fields) + REC, timeout=timeout)
@@ -418,14 +481,15 @@ def read_commits(h: HgRepo, revset: str, timeout: float) -> list[Commit]:
         parts = raw.split(SEP.encode())
         if len(parts) < len(fields):
             continue
-        rev, node, phase, p1, p2, branch, hgdate, iso, author, close, adds, mods, lfs, marks = parts[:14]
-        when = int(float(_text(hgdate).split()[0] or 0))
+        rev, node, phase, p1, p2, branch, hgdate, author, close, adds, mods, lfs, marks = parts[:13]
+        when = int(float(_text(hgdate).split()[0] or 0))  # seconds since 1970 in UTC; the offset is the author's zone
         names = [fs_decode(p) for p in (adds.split(LIST.encode()) + mods.split(LIST.encode())) if p]
         commits.append(Commit(
             rev=int(rev), node=_text(node), phase=_text(phase), p1=int(p1), p2=int(p2), branch=_text(branch),
-            when=when, date=_text(iso) if when > 0 else "", author=_text(author), closes=_text(close) == "1",
+            when=when, date=datetime.fromtimestamp(when, tz=timezone.utc).isoformat() if when > 0 else "",
+            author=_text(author), closes=_text(close) == "1",
             files=names, lfs=[fs_decode(p) for p in lfs.split(LIST.encode()) if p],
-            bookmarks=[_text(b) for b in marks.split(LIST.encode()) if b], desc=_text(SEP.encode().join(parts[14:])),
+            bookmarks=[_text(b) for b in marks.split(LIST.encode()) if b], desc=_text(SEP.encode().join(parts[13:])),
         ))
     return sorted(commits, key=lambda c: c.rev)
 
@@ -454,6 +518,20 @@ def heads_of(commits: Iterable[Commit], revs: set[int]) -> list[int]:
     """Commits of ``revs`` with no child in ``revs``."""
     has_child = {p for c in commits if c.rev in revs for p in (c.p1, c.p2)}
     return sorted(r for r in revs if r not in has_child)
+
+
+MAIN_BOOKMARKS = ("main", "master", "trunk", "default")  # the names a converted Git repository gives its main line
+
+
+def pick_head(open_heads: list[Commit]) -> tuple[Commit, str]:
+    """The open head whose files are measured, and why: the ``@`` bookmark, then a bookmark named main, master, trunk or
+    default, then the newest (a guess: a converted Git repository's newest head can be its gh-pages website)."""
+    for mark in ("@", *MAIN_BOOKMARKS):
+        for c in open_heads:
+            if mark in c.bookmarks:
+                return c, f"bookmark {mark}"
+    newest = max(open_heads, key=lambda c: (c.when, c.rev))
+    return newest, "newest head" if len(open_heads) > 1 else "only head"
 
 
 def branch_heads(commits: list[Commit], revs: set[int], branch: str) -> list[Commit]:
@@ -571,7 +649,7 @@ def export(h: HgRepo, rev: int, dest: Path, files: dict[str, int], lfs: list[str
         # (.hglf/...) holds only the largefile's hash.
         cache = h.work / "largefiles-placeholders"
         for start in range(0, len(large), 100):
-            out = run_hg(h, "cat", "-r", str(rev), *("path:" + p for p in large[start:start + 100]), timeout=600)
+            out = run_hg(h, "cat", "-r", str(rev), *("path:" + hg_arg(p) for p in large[start:start + 100]), timeout=600)
             for digest in _text(out).split():
                 if re.fullmatch(r"[0-9a-f]{40}", digest):
                     (cache / digest).write_bytes(b"")
@@ -581,6 +659,7 @@ def export(h: HgRepo, rev: int, dest: Path, files: dict[str, int], lfs: list[str
         listing.write_bytes(b"".join(fs_encode(p) + b"\n" for p in lfs))
         args += ["-X", f"listfile:{listing}"]
     run_hg(h, *args, str(dest), config=["--config", "ui.archivemeta=false"], timeout=3600)
+    renamed = _rename_legacy_names(dest, files)
     for path in lfs:
         target = dest / path
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -588,7 +667,8 @@ def export(h: HgRepo, rev: int, dest: Path, files: dict[str, int], lfs: list[str
     (dest / ".hg_archival.txt").unlink(missing_ok=True)
     if log:
         log.info("hg %s: exported r%s (%s files, %s placeholders)", h.repo.name, rev, len(files), len(skip))
-    return {"files": len(files), "bytes": need, "largefiles_placeholders": len(large), "lfs_placeholders": len(lfs)}
+    return {"files": len(files), "bytes": need, "largefiles_placeholders": len(large), "lfs_placeholders": len(lfs),
+            "names_not_utf8": renamed}
 
 
 def subrepos(tree: Path) -> list[str]:
@@ -602,7 +682,7 @@ def subrepos(tree: Path) -> list[str]:
 def blame(h: HgRepo, rev: int, path: str, timeout: float = 300) -> list[int]:
     """The revision that last changed each line of ``path`` at ``rev``. ``-w``: whitespace-only changes are ignored, as
     with Subversion and Perforce. Only revision numbers are printed, never the lines."""
-    out = run_hg(h, "annotate", "-r", str(rev), "-w", "-T", "{lines % '{rev} '}", "path:" + path, timeout=timeout)
+    out = run_hg(h, "annotate", "-r", str(rev), "-w", "-T", "{lines % '{rev} '}", "path:" + hg_arg(path), timeout=timeout)
     return [int(x) for x in out.split()]
 
 
@@ -717,3 +797,124 @@ def export_commits_jsonl(
         if log:
             log.warning("commits.jsonl: line counts for the newest %s of %s commits (cost cap)", len(rows), len(keep))
     return {"counted": len(rows), "missing": missing, "timed_out": timed_out, "capped": capped}
+
+
+# --------------------------------------------------------------------------- which commits count, which files are measured
+
+
+@dataclass
+class Selection:
+    history: set[int]  # the commits that count
+    secret: set[int]  # left out
+    rule: str
+    heads: list[int]  # every head of ``history``, closed ones included: their hashes repeat the run
+    chosen: Commit  # the commit whose files are measured
+    chosen_by: str
+    branch: str
+    open_heads: list[Commit]  # every open head of ``history``, on every branch (for the UI)
+    warnings: list[str]
+
+
+def _all_branch_heads(commits: list[Commit], revs: set[int]) -> list[Commit]:
+    return [c for b in sorted({c.branch for c in commits if c.rev in revs}) for c in branch_heads(commits, revs, b)]
+
+
+def select(h: HgRepo, commits: list[Commit], *, name: str, given_rev: str = "", given_heads: Iterable[str] = (),
+           given_branch: str = "") -> Selection:
+    """The commits that count and the commit whose files are measured. Raises HgError with what to do instead.
+
+    History: the ancestors of the given heads; else every shared commit up to the pin (also when the commit given is a
+    head of it, as when it was picked among the heads); else, for an older commit, its ancestors and the commits on
+    other branches dated on or before it. Secret commits are left out.
+    Files: the commit given; else the bookmark given; else the branch's open head with the @ bookmark, then one with a
+    main, master, trunk or default bookmark, then the newest (with a warning)."""
+    by_rev = {c.rev: c for c in commits}
+    by_node = {c.node: c for c in commits}
+    parents = {c.rev: (c.p1, c.p2) for c in commits}
+    given_heads = [n.strip().lower() for n in given_heads if n.strip()]
+    warnings: list[str] = []
+    shared = {c.rev for c in commits if c.phase != "secret"}
+    chosen: Commit | None = None
+    chosen_by = "commit given"
+    if given_rev:
+        chosen = by_node.get(resolve_rev(h, given_rev))
+        if chosen is None:
+            raise HgError(f"commit {given_rev} is not in the history up to the pin")
+        if chosen.phase == "secret":
+            raise HgError(f"commit {given_rev} is secret (private, never shared); give a shared commit")
+
+    if given_heads:
+        missing = [n for n in given_heads if n not in by_node]
+        if missing:
+            raise HgError(f"{len(missing)} of the {len(given_heads)} given heads are not in this repository "
+                          f"({', '.join(m[:12] for m in missing)}); pull them first")
+        candidate = ancestors(parents, [by_node[n].rev for n in given_heads])
+        rule = "ancestors of the given heads"
+    elif chosen is not None and chosen in _all_branch_heads(commits, shared):
+        candidate = set(by_rev)
+        rule = "every commit up to the pin"
+        chosen_by = "head given"
+    elif chosen is not None:
+        later = descendants(commits, chosen.rev)
+        dated = [c.rev for c in commits if c.rev not in later and c.when <= chosen.when]
+        candidate = ancestors(parents, [chosen.rev, *dated])
+        rule = "ancestors of the given commit, and commits on other branches dated on or before it"
+        warnings.append(f"only a commit was given ({chosen.node[:12]}): commits on branches not merged into it are "
+                        f"taken by their recorded date (on or before {chosen.date[:10] or 'no date'}), so they are "
+                        "approximate; give the heads saved in hg_source.json (--hg-heads) to repeat a run exactly")
+    else:
+        candidate = set(by_rev)
+        rule = "every commit up to the pin"
+    secret = {r for r in candidate if by_rev[r].phase == "secret"}
+    history = candidate - secret
+    if secret:
+        warnings.append(f"{len(secret)} secret commits are left out: they are private and were never shared")
+    if not history:
+        raise HgError(f"{name} has no shared commits up to the pin")
+    if chosen is not None and chosen.rev not in history:
+        raise HgError(f"commit {given_rev} is not an ancestor of the given heads")
+
+    def others(chosen: Commit, heads: list[Commit]) -> str:
+        return ", ".join(c.node[:12] + (f" ({', '.join(c.bookmarks)})" if c.bookmarks else "")
+                         for c in heads if c is not chosen)
+
+    if chosen is not None:
+        branch = chosen.branch
+        if given_branch and given_branch != branch and given_branch not in chosen.bookmarks:
+            raise HgError(f"commit {given_rev} is on branch {branch}, not {given_branch}")
+        open_tips = [c for c in branch_heads(commits, history, branch) if not c.closes]
+        if chosen_by == "head given" and len(open_tips) > 1:
+            warnings.append(f"branch {branch} has {len(open_tips)} open heads; the one given, {chosen.node[:12]} "
+                            f"(r{chosen.rev}), is measured; the others: {others(chosen, open_tips)}")
+    else:
+        branch = given_branch or "default"
+        tips = branch_heads(commits, history, branch)
+        marked = [c for c in commits if c.rev in history and given_branch and given_branch in c.bookmarks]
+        if not tips and marked:
+            # A bookmark (a converted Git repository's master, say): measure the commit it marks.
+            chosen, chosen_by, branch = marked[0], f"bookmark {given_branch} given", marked[0].branch
+        elif not tips:
+            listing = []
+            for b in sorted({by_rev[r].branch for r in history}):
+                n = sum(1 for c in branch_heads(commits, history, b) if not c.closes)
+                if n:
+                    listing.append(f"{b} ({n} open head{'' if n == 1 else 's'})")
+            marks = sorted({m for r in history for m in by_rev[r].bookmarks})
+            hint = "choose the branch whose files are measured with --hg-branch" if not given_branch else "check the name"
+            raise HgError(f"{name} has no branch named {branch}; {hint}. Open branches: {', '.join(listing) or 'none'}"
+                          + (f"; bookmarks: {', '.join(marks)}" if marks else ""))
+        else:
+            open_tips = [c for c in tips if not c.closes]
+            if open_tips:
+                chosen, chosen_by = pick_head(open_tips)
+                if len(open_tips) > 1:
+                    why = (f"the one with the bookmark {chosen_by.split(' ', 1)[1]}" if chosen_by.startswith("bookmark")
+                           else "the newest, as no @, main, master, trunk or default bookmark marks one")
+                    warnings.append(f"branch {branch} has {len(open_tips)} open heads; {why}, {chosen.node[:12]} "
+                                    f"(r{chosen.rev}), is measured; the others: {others(chosen, open_tips)}")
+            else:
+                chosen, chosen_by = max(tips, key=lambda c: (c.when, c.rev)), "newest closed head"
+                warnings.append(f"branch {branch} is closed; its newest head {chosen.node[:12]} (r{chosen.rev}) is measured")
+    open_heads = [c for c in _all_branch_heads(commits, history) if not c.closes]
+    return Selection(history=history, secret=secret, rule=rule, heads=heads_of(commits, history), chosen=chosen,
+                     chosen_by=chosen_by, branch=branch, open_heads=open_heads, warnings=warnings)

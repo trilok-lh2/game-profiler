@@ -6,6 +6,7 @@ outputs
 svn-workingcopies
 plastic-workspaces
 p4-workspaces
+hg-repos
 .env
 __pycache__
 *.pyc

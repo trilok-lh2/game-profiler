@@ -72,18 +72,21 @@ RUN set -eux; \
 
 WORKDIR /app
 
-COPY requirements.txt .
+COPY requirements.txt requirements-hg.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
+# Mercurial, for the "Mercurial (local)" mode: the pinned release, every file checked against its SHA-256.
+RUN pip install --no-cache-dir --require-hashes -r requirements-hg.txt && python -c "import mercurial.util"
 
 COPY game_profiler.py game_ui.py game_metrics.py game_sources.py ai_evidence.py svn_metrics.py plastic_metrics.py summary_xlsx.py LH2-DataLabs.svg ./
-COPY p4_metrics.py p4_ui.py ./
+COPY p4_metrics.py p4_ui.py hg_metrics.py hg_ui.py ./
 
-RUN mkdir -p /app/outputs/raw-extracts /data/svn-workingcopies /data/plastic-workspaces /data/p4-workspaces
+RUN mkdir -p /app/outputs/raw-extracts /data/svn-workingcopies /data/plastic-workspaces /data/p4-workspaces /data/hg-repos
 
 ENV EXTRACT_UI_DOCKER=1 \
     DEFAULT_SVN_WORKINGCOPIES_DIR=/data/svn-workingcopies \
     DEFAULT_PLASTIC_WORKSPACES_DIR=/data/plastic-workspaces \
     DEFAULT_P4_WORKSPACES_DIR=/data/p4-workspaces \
+    DEFAULT_HG_REPOS_DIR=/data/hg-repos \
     HOST_OUTPUT_HINT=./outputs/raw-extracts \
     PYTHONUNBUFFERED=1
 

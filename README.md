@@ -1,6 +1,6 @@
 # Game Profiler
 
-Profiles game projects kept in **Subversion**, **Plastic SCM** (Unity Version Control) or **Perforce** (Helix Core). It uses fixed rules only, never an LLM, and its output holds numbers and metadata, never source code.
+Profiles game projects kept in **Subversion**, **Plastic SCM** (Unity Version Control), **Perforce** (Helix Core) or **Mercurial**. It uses fixed rules only, never an LLM, and its output holds numbers and metadata, never source code.
 
 ## What it reports
 
@@ -64,9 +64,9 @@ Nothing has to be installed first. Pick one:
 | Directly | `run.bat` | `run.command` | `./run.sh` | <http://127.0.0.1:8766> |
 | In Docker | `run-docker.bat` | `run-docker.command` | `./run-docker.sh` | <http://localhost:8767> |
 
-**Directly:** the first start downloads what is missing (Python, `scc`, `svn`, and Perforce's `p4` r25.2, checked against its SHA-256) into `.tools`, without admin rights. If a download is blocked (for example `cdist2.perforce.com` for `p4`), the page still opens and says which kind of project cannot be read until the tool is there. Perforce publishes no `p4` r25.2 for Intel Macs; install `p4` yourself there or use Docker. Plastic needs Unity's client (`cm`), which is large and asks for admin rights, so you are asked first. A "no" is remembered in `.tools/no-plastic`; delete that file to be asked again. `SETUP_PLASTIC=1` installs it without the question, `SETUP_PLASTIC=0` never asks. On Linux this works on Debian and Ubuntu (Intel/AMD); elsewhere use Docker.
+**Directly:** the first start downloads what is missing (Python, `scc`, `svn`, and Perforce's `p4` r25.2, checked against its SHA-256) into `.tools`, and the pinned Mercurial 7.2.6 (`requirements-hg.txt`, every file checked against its SHA-256) into `.venv`, also into a `.venv` from an earlier start, without admin rights. If a download is blocked (for example `cdist2.perforce.com` for `p4`), the page still opens and says which kind of project cannot be read until the tool is there. Perforce publishes no `p4` r25.2 for Intel Macs; install `p4` yourself there or use Docker. Plastic needs Unity's client (`cm`), which is large and asks for admin rights, so you are asked first. A "no" is remembered in `.tools/no-plastic`; delete that file to be asked again. `SETUP_PLASTIC=1` installs it without the question, `SETUP_PLASTIC=0` never asks. On Linux this works on Debian and Ubuntu (Intel/AMD); elsewhere use Docker.
 
-**In Docker:** the image holds every tool (`p4` on Intel/AMD and ARM, the Plastic client only on Intel/AMD computers). If Docker is missing, you are asked before it is installed. With Docker in place, `docker compose up -d --build` does the same.
+**In Docker:** the image holds every tool (Mercurial, `p4` on Intel/AMD and ARM, the Plastic client only on Intel/AMD computers). If Docker is missing, you are asked before it is installed. With Docker in place, `docker compose up -d --build` does the same.
 
 **Newest commits to read in detail** on the page (default 1000) sets how many commits get lines added and removed; every other number always covers the whole history. On the command line it is `EXTRACT_COMMIT_DETAIL_LIMIT`.
 
@@ -76,13 +76,14 @@ From the command line:
 SVN_PASSWORD=... python game_profiler.py --svn-url https://host/svn/game/trunk --svn-user alice
 PLASTIC_PASSWORD=... python game_profiler.py --plastic-server host:8087 --plastic-user alice --plastic-repo game
 P4_PASSWORD=... python game_profiler.py --p4-port ssl:perforce.example.com:1666 --p4-user alice --p4-path //depot/Game/Main
+python game_profiler.py --hg-repo /path/to/game     # a local Mercurial repository (the folder with .hg)
 ```
 
 `--svn-url` and `--plastic-repo` can be repeated. `--resume <run folder>` continues an interrupted run. Projects that failed on a timeout, network or disk error are retried once at the end.
 
 ## Good to know
 
-- **It needs the server.** Commits, people and dates live there; a folder alone cannot give them.
+- **It needs the server** for Subversion, Plastic and Perforce: commits, people and dates live there; a folder alone cannot give them. A Mercurial repository holds its whole history, so it is read from its folder.
 - **Files you already have.** To skip the download, point `--svn-local-root` / `--plastic-local-root` at updated working copies (in Docker: `./svn-workingcopies`, `./plastic-workspaces`). A Subversion copy is named after the URL's path (`https://host/svn/game/trunk` is `svn-game-trunk`), a Plastic one after its repository. They are read in place and never changed.
 - **Which branch.** Lines are counted on the Subversion URL given (`trunk` for a project root) or Plastic's main branch.
 - **Passwords** come from the environment or the UI and are never written to disk, logs or the output. Subversion gets it on stdin; `cm configure` briefly shows it on a local command line.
@@ -160,6 +161,88 @@ Known limits:
 - A download needs a user that may create a client workspace; when protections or triggers forbid it, use a synced
   workspace instead.
 
+## Mercurial
+
+Put each repository (a folder with `.hg`, a full clone) in `./hg-repos` (`DEFAULT_HG_REPOS_DIR`; in Docker
+`LOCAL_HG_REPOS_DIR`, mounted read-only at `/data/hg-repos`). In the UI choose **Mercurial (local)**, **List
+repositories** and **Add** the ones to measure. **Show heads** lists every open head of each repository with its
+branch, bookmarks, date (UTC) and number of files, and marks the one that will be measured; pick another head there to
+measure it instead. The run cannot start until the heads of exactly these inputs were shown, and a head chosen only
+for being the newest must be confirmed (**Confirm: measure this newest head**) or another picked. The server refuses
+the start too.
+
+On the command line:
+
+```bash
+python game_profiler.py --hg-repo /path/to/game [--hg-branch NAME] [--hg-rev REV] [--hg-heads NODE,NODE]
+python game_profiler.py --hg-root /path/to/folder      # every repository right below the folder
+```
+
+With several repositories, give `--hg-branch`, `--hg-rev` and `--hg-heads` as `DIR=VALUE`.
+
+- **One pinned commit.** The newest commit when the run starts is pinned and its full hash is saved in
+  `projects/<name>/hg_source.json`; a commit or pull during the run is not counted (the run warns that the
+  repository changed, and checks that the pinned commits are still there).
+- **Commits from every branch, lines from one.** Commits count on every branch, merges and closed branches included,
+  up to the pin. Draft commits count; secret commits (private, never shared) are left out with a warning. Change ids
+  are the local revision numbers, and revision 0 is a real commit. Lines are counted on one branch, `default` unless
+  `--hg-branch` names another branch or a bookmark. Of several open heads on that branch the one with the `@`
+  bookmark is measured, then one with a `main`, `master`, `trunk` or `default` bookmark (a converted Git repository's
+  main line), else the newest, with a warning that lists the others. A repository without a `default` branch fails
+  with the list of its branches and bookmarks.
+- **Repeating a run.** `hg_source.json` lists the full hashes of every head at the pin, closed ones included.
+  `--hg-heads` with those hashes (and `--hg-rev` with the measured commit) counts exactly the same commits on any
+  clone that has them, whatever its local numbers. `--hg-rev` alone measures that commit: if it is a head, every
+  commit up to the pin counts; if it is older, its ancestors count, plus commits on unmerged branches dated on or
+  before it (approximate: a warning says so).
+- **Authors** are counted by name, without the email. An author with an email only gets the name used with that email
+  on other commits, else the part before the `@`; a warning lists different emails that became one name. A commit
+  dated 0 (1970) is counted without a date, with a warning. All dates are converted to UTC.
+- **Read only.** The client's repository and working copy are never changed and the working copy is never read. The
+  profiler makes a temporary view in its own work folder: a `.hg` folder with copies of `requires`, `bookmarks` and
+  `localtags`, and a link to the repository's store (a junction on Windows). If no link can be made (for example
+  `./outputs` mounted from Windows into Docker), the store is copied after a free-space check. The files are
+  exported from the pinned commit with `hg archive` into a temporary folder. Deleting the view removes the link
+  first and never deletes through it, also after a killed run.
+- **Safety.** Only the profiler's own pinned Mercurial runs (never another `hg` on `PATH`), with `HGPLAIN=1`, an
+  empty `HGRCPATH` and `HGRCSKIPREPO=1`: no user or repository config, extension or hook can run (tested with an
+  hgrc whose hooks and extension would write a file). Every command is checked against an allowlist of reading
+  commands (`log`, `files`, `annotate`, `archive`, `cat` of largefile placeholders, `version`) and options before it
+  starts.
+- **Largefiles and LFS** are never downloaded: their files are empty placeholders, and a warning gives how many.
+  Subrepositories are not read; a warning names them.
+- **Time.** The history's line counts have their own time limit, `HG_DETAIL_TIMEOUT` (seconds; default the history
+  limit). What does not fit is left out with a warning; LoC, commit count, contributors and the period stay complete.
+
+What has been tested, and what has not:
+
+- Tested with Mercurial 7.2.6 on repositories the tests create, on Windows 11 (x64) and Linux (Docker): a Unity and
+  an Unreal game with known answers (the Unity one gives the same LoC as the Perforce test of the same files),
+  branches, merges, a closed branch, several heads, bookmarks, a converted-Git-style repository whose newest head is
+  gh-pages, local tags, secret and draft commits, a commit dated 1970, dates in +09:00 and -08:00 near midnight,
+  largefiles, LFS, an old repository without a store, a read-only repository, hgrc code, a
+  commit and a strip during the run, a failed and a killed run, then resume or a new run. The UI was tested with a
+  full run over HTTP. The Docker image built and ran from the UI with `./outputs` and the repositories mounted from
+  Windows: the store link worked there, and a run with the link forced to fail used the copy with the same numbers.
+  Repositories made on Windows and read on Linux (Docker) store names in the Windows code page: such names are read
+  as Windows-1252, with a warning. `run.bat` (Windows 11) and `run.sh` (Linux, in Docker) installed Mercurial into a
+  new `.venv` and into an existing one without it; with pip blocked they showed the note and opened the page.
+- **Never tested:** a real client repository (how long a large history takes is unknown), folder or file names with
+  non-English letters on Windows (Mercurial on Windows uses the ANSI code page, so the tests could not even commit
+  such a name there; they are tested on Linux only), a repository made on Linux or macOS with such names read on
+  Windows (Mercurial there reads the names in the ANSI code page, so they may be shown garbled), repositories on network drives, Mercurial versions other than 7.2.6 writing the repository, the
+  `evolve` extension's obsolete commits beyond hidden ones, shared repositories (`hg share`, read through their
+  source), subrepositories (only named in a warning), narrow and shallow (`remotefilelog`) clones (refused by their
+  requirements, without a test), and `run.command` on macOS.
+
+Known limits:
+
+- Only local repositories: nothing is pulled or downloaded, so a clone that is behind its server is measured as it is.
+- Lines in largefiles, LFS files and subrepositories are not counted.
+- A name stored in a Windows code page other than Western (Windows-1252) is read with wrong letters on Linux, and on
+  a Windows folder mounted into Docker, two such names that differ only in those letters cannot be told apart.
+- `--hg-rev` alone with an older commit takes unmerged branches by their recorded date, which a committer can set.
+
 ## Limits
 
 - Plastic has been tested on a live 11.0.16 server with a username and password, on small projects. Unity's cloud and other logins (LDAP, single sign-on) are untested.
@@ -176,7 +259,9 @@ Known limits:
 | `game_sources.py` | Reads one project at a pinned revision |
 | `svn_metrics.py`, `plastic_metrics.py`, `p4_metrics.py` | The `svn`, `cm` and `p4` commands |
 | `p4_ui.py` | The Perforce part of the browser UI |
+| `hg_metrics.py`, `hg_ui.py` | Mercurial: the reading commands, their allowlist and the temporary view; its part of the browser UI |
+| `requirements-hg.txt` | The pinned Mercurial, with the SHA-256 of every file |
 | `game_metrics.py` | Line counts and their buckets, contributors and period |
 | `ai_evidence.py` | Rules that look for AI-written code |
 | `summary_xlsx.py` | Excel copy of the summary |
-| `test_*.py` | Tests: `python -m unittest`. The Perforce tests need `p4` and `p4d`; `test.Dockerfile` has everything: `docker build -f test.Dockerfile -t game-profiler-test .` then `docker run --rm -v "$PWD:/src:ro" game-profiler-test` |
+| `test_*.py` | Tests: `python -m unittest`. The Perforce tests need `p4` and `p4d`, the Mercurial tests `requirements-hg.txt`; `test.Dockerfile` has everything: `docker build -f test.Dockerfile -t game-profiler-test .` then `docker run --rm -v "$PWD:/src:ro" game-profiler-test` |

@@ -496,79 +496,14 @@ def _read_hg(
     log.info("hg %s: pinned at r%s %s", name, pin_rev, pin_node)
     commits = hg_metrics.read_commits(h, f"0:{pin_rev}", timeout)
     by_rev = {c.rev: c for c in commits}
-    by_node = {c.node: c for c in commits}
     parents = {c.rev: (c.p1, c.p2) for c in commits}
 
-    given_rev = _hg_rev_given(info)
-    given_heads = [str(n).strip().lower() for n in info.get("heads") or []]
-    given_branch = str(info.get("branch") or "").strip()
-    chosen: hg_metrics.Commit | None = None
-    if given_rev:
-        chosen = by_node.get(hg_metrics.resolve_rev(h, given_rev))
-        if chosen is None:
-            raise hg_metrics.HgError(f"commit {given_rev} is not in the history up to the pin")
-        if chosen.phase == "secret":
-            raise hg_metrics.HgError(f"commit {given_rev} is secret (private, never shared); give a shared commit")
-
-    # History: which commits count.
-    if given_heads:
-        missing = [n for n in given_heads if n not in by_node]
-        if missing:
-            raise hg_metrics.HgError(f"{len(missing)} of the {len(given_heads)} given heads are not in this repository "
-                                     f"({', '.join(m[:12] for m in missing)}); pull them first")
-        candidate = hg_metrics.ancestors(parents, [by_node[n].rev for n in given_heads])
-        rule = "ancestors of the given heads"
-    elif chosen is not None:
-        later = hg_metrics.descendants(commits, chosen.rev)
-        dated = [c.rev for c in commits if c.rev not in later and c.when <= chosen.when]
-        candidate = hg_metrics.ancestors(parents, [chosen.rev, *dated])
-        rule = "ancestors of the given commit, and commits on other branches dated on or before it"
-        warnings.append(f"only a commit was given ({chosen.node[:12]}): commits on branches not merged into it are "
-                        f"taken by their recorded date (on or before {chosen.date[:10] or 'no date'}), so they are "
-                        "approximate; give the heads saved in hg_source.json (--hg-heads) to repeat a run exactly")
-    else:
-        candidate = set(by_rev)
-        rule = "every commit up to the pin"
-    secret = {r for r in candidate if by_rev[r].phase == "secret"}
-    history = candidate - secret
-    if secret:
-        warnings.append(f"{len(secret)} secret commits are left out: they are private and were never shared")
-    if not history:
-        raise hg_metrics.HgError(f"{name} has no shared commits up to the pin")
-    if chosen is not None and chosen.rev not in history:
-        raise hg_metrics.HgError(f"commit {given_rev} is not an ancestor of the given heads")
-    heads = hg_metrics.heads_of(commits, history)
-
-    # Files: one commit of one branch.
-    if chosen is not None:
-        branch = chosen.branch
-        if given_branch and given_branch != branch:
-            raise hg_metrics.HgError(f"commit {given_rev} is on branch {branch}, not {given_branch}")
-    else:
-        branch = given_branch or "default"
-        tips = hg_metrics.branch_heads(commits, history, branch)
-        if not tips:
-            branches = sorted({by_rev[r].branch for r in history})
-            listing = []
-            for b in branches:
-                n = sum(1 for c in hg_metrics.branch_heads(commits, history, b) if not c.closes)
-                if n:
-                    listing.append(f"{b} ({n} open head{'' if n == 1 else 's'})")
-            hint = "choose the branch whose files are measured with --hg-branch" if not given_branch else "check the name"
-            raise hg_metrics.HgError(f"{name} has no branch named {branch}; {hint}. Open branches: "
-                                     f"{', '.join(listing) or 'none'}")
-        open_tips = [c for c in tips if not c.closes]
-        if open_tips:
-            marked = [c for c in open_tips if "@" in c.bookmarks]
-            chosen = marked[0] if marked else max(open_tips, key=lambda c: (c.when, c.rev))
-            if len(open_tips) > 1:
-                others = ", ".join(c.node[:12] for c in open_tips if c is not chosen)
-                warnings.append(f"branch {branch} has {len(open_tips)} open heads; "
-                                f"{'the one with the @ bookmark' if marked else 'the newest'}, {chosen.node[:12]} "
-                                f"(r{chosen.rev}), is measured; the others: {others}")
-        else:
-            chosen = max(tips, key=lambda c: (c.when, c.rev))
-            warnings.append(f"branch {branch} is closed; its newest head {chosen.node[:12]} (r{chosen.rev}) is measured")
+    sel = hg_metrics.select(h, commits, name=name, given_rev=_hg_rev_given(info),
+                            given_heads=[str(n) for n in info.get("heads") or []],
+                            given_branch=str(info.get("branch") or "").strip())
+    warnings.extend(sel.warnings)
+    history, secret, rule, heads, chosen, chosen_by, branch = (
+        sel.history, sel.secret, sel.rule, sel.heads, sel.chosen, sel.chosen_by, sel.branch)
     lines = chosen.rev
     log.info("hg %s: lines from %s r%s %s; commits: %s", name, branch, lines, chosen.node, rule)
 
@@ -610,6 +545,9 @@ def _read_hg(
     if placeholders:
         warnings.append(f"{placeholders} files are largefiles or LFS files: their contents were not read or downloaded, "
                         "so they are empty placeholders and any lines in them are not counted")
+    if exported["names_not_utf8"]:
+        warnings.append(f"{exported['names_not_utf8']} file or folder names are not UTF-8 (the repository was probably made "
+                        "on Windows): they are read as Windows-1252, so a letter in them may be shown wrongly")
     subs = hg_metrics.subrepos(scratch)
     if subs:
         warnings.append(f"subrepositories are not read, so their lines are missing: {', '.join(subs)}")
@@ -617,8 +555,9 @@ def _read_hg(
     record: dict[str, Any] = {
         "repo": name, "hg_version": hg_metrics.hg_version(), "requirements": h.requirements, "view": h.view_kind,
         "pin": {"rev": pin_rev, "node": pin_node}, "history_rule": rule,
-        "heads": [by_rev[r].node for r in heads], "heads_given": bool(given_heads),
-        "lines": {"branch": branch, "rev": lines, "node": chosen.node, "closed": chosen.closes},
+        "heads": [by_rev[r].node for r in heads], "heads_given": bool(info.get("heads")),
+        "lines": {"branch": branch, "rev": lines, "node": chosen.node, "closed": chosen.closes,
+                  "bookmarks": chosen.bookmarks, "chosen_by": chosen_by},
         "commits": len(kept), "secret_left_out": len(secret), "undated": undated, "export": exported,
         "line_counts": {"counted": counts["counted"], "missing": len(counts["missing"]),
                         "timed_out": counts["timed_out"], "capped": counts["capped"]},

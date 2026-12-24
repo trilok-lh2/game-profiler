@@ -4,6 +4,7 @@ rem Double-click this file. First run creates .venv, installs requirements and d
 rem Python 3.10+ is used if found, else a pinned standalone Python is downloaded into .tools\python.
 rem For Plastic SCM it offers to install Unity's client (cm). SETUP_PLASTIC=1 installs it without asking, 0 never asks.
 rem For Perforce it downloads Perforce's client (p4 r25.2, checked against its SHA-256) into .tools\p4, no admin.
+rem For Mercurial it installs the pinned release (requirements-hg.txt, every file's SHA-256 checked) into .venv, no admin.
 setlocal
 cd /d "%~dp0"
 
@@ -37,6 +38,10 @@ where p4 >nul 2>nul
 if errorlevel 1 call :getp4
 where p4 >nul 2>nul
 if errorlevel 1 echo note: p4 is missing, so Perforce projects cannot be read. Allow cdist2.perforce.com, or put p4.exe in .tools\p4, and start again.
+
+rem Mercurial: installed into .venv on its own (also into an existing .venv). Without it the page still opens.
+".venv\Scripts\python.exe" -c "import mercurial.util" >nul 2>nul
+if errorlevel 1 call :gethg
 
 rem cm (Plastic): Unity's installer is large and needs admin rights, so ask first
 call :findcm
@@ -133,6 +138,17 @@ del ".tools\p4\p4.download"
 echo.
 echo The downloaded p4 does not match the SHA-256 it should have, so it was not used.
 echo Perforce may have replaced the file. Tell LH2; until then Perforce projects cannot be read.
+goto :eof
+
+:gethg
+echo installing Mercurial 7.2.6 into .venv (one time, every file checked against its SHA-256) ...
+".venv\Scripts\python.exe" -m pip install -q --disable-pip-version-check --require-hashes -r requirements-hg.txt || goto :hgfailed
+".venv\Scripts\python.exe" -c "import mercurial.util" >nul 2>nul || goto :hgfailed
+goto :eof
+:hgfailed
+echo.
+echo note: Mercurial could not be installed (offline, or pypi.org blocked), so Mercurial repositories cannot be read.
+echo The page opens anyway; only Mercurial needs it. Start this file again to retry.
 goto :eof
 
 :findcm

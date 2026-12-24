@@ -4,6 +4,7 @@
 # Python 3.10+ is used if found, else a pinned standalone Python is downloaded into .tools/python (no admin).
 # For Plastic SCM it offers to install Unity's client (cm). SETUP_PLASTIC=1 installs it without asking, 0 never asks.
 # For Perforce it downloads Perforce's client (p4 r25.2, checked against its SHA-256) into .tools/bin, no admin.
+# For Mercurial it installs the pinned release (requirements-hg.txt, every file's SHA-256 checked) into .venv, no admin.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -133,6 +134,14 @@ if ! have_p4; then
   have_p4 || fetch_p4 || true
   hash -r
   have_p4 || echo "note: p4 is missing, so Perforce projects cannot be read. Allow cdist2.perforce.com, or install p4, and re-run."
+fi
+
+# Mercurial: installed into .venv on its own (also into an existing .venv). Without it the page still opens.
+have_hg() { .venv/bin/python -c 'import mercurial.util' >/dev/null 2>&1; }
+if ! have_hg; then
+  echo "installing Mercurial 7.2.6 into .venv (one time, every file checked against its SHA-256)..."
+  .venv/bin/python -m pip install -q --disable-pip-version-check --require-hashes -r requirements-hg.txt || true
+  have_hg || echo "note: Mercurial could not be installed (offline, or pypi.org blocked), so Mercurial repositories cannot be read. The page opens anyway; re-run to retry."
 fi
 
 # cm (Plastic): Unity's installer is large and needs admin rights, so ask first.
