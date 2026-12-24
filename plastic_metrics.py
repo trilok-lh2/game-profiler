@@ -35,6 +35,8 @@ from typing import Any, Callable, Iterator
 PLASTIC_LINES_LIMIT = int(os.environ.get("PLASTIC_LINES_LIMIT", "50000"))
 PLASTIC_CAT_MAX_BYTES = int(os.environ.get("PLASTIC_CAT_MAX_BYTES", str(2 * 1024 * 1024)))
 LINES_WORKERS = 8
+LOG_CHANGESETS = 2000  # changesets per `cm log` call, so one answer stays small on a large repository
+ACTIONS = {"A": "added", "C": "modified", "D": "deleted", "M": "moved"}
 DATE_FORMAT = "yyyy-MM-ddTHH:mm:sszzz"
 # Field / record separators for ``--format`` (comments can hold tabs and newlines).
 FS = "\x1f"
@@ -175,6 +177,37 @@ def iter_changesets(conn: PlasticConn, repo: str, timeout: int = 900) -> Iterato
     yield from rows
 
 
+def changed_files(
+    conn: PlasticConn, repo: str, changes: list[dict[str, Any]], timeout: int = 900,
+    tick: Callable[[int, int, str], None] | None = None,
+) -> dict[int, list[dict[str, str]]]:
+    """``{changeset: [{"path", "action"}]}`` from ``cm log``, which lists many changesets in one answer.
+
+    The log does not say what is a folder: paths with something below them are taken for one and left out."""
+    ids = sorted(c["change"] for c in changes)
+    found: dict[int, dict[str, str]] = {}
+    before = 0
+    for i in range(0, len(ids), LOG_CHANGESETS):
+        if tick is not None:
+            tick(i, len(ids), "commits")
+        last = ids[min(i + LOG_CHANGESETS, len(ids)) - 1]
+        text = run_cm(
+            conn, "log", f"cs:{last}@{conn.spec(repo)}", f"--from=cs:{before}@{conn.spec(repo)}", "--allbranches",
+            "--repositorypaths", f"--csformat={RS}{{changesetid}}{{items}}", f"--itemformat={FS}{{shortstatus}}{{path}}",
+            timeout=timeout)
+        for record in text.split(RS)[1:]:
+            number, *items = record.split(FS)
+            if number.strip().isdigit():
+                files = found.setdefault(int(number), {})
+                for item in items:
+                    files.setdefault(item[1:].strip("\r\n").lstrip("/"), ACTIONS.get(item[:1], item[:1]))
+        before = last
+    if ids and not found:
+        raise PlasticError("cm log listed no changesets")
+    folders = {path[:i] for files in found.values() for path in files for i, ch in enumerate(path) if ch == "/"} | {""}
+    return {n: [{"path": p, "action": a} for p, a in sorted(files.items()) if p not in folders] for n, files in found.items()}
+
+
 def merge_destinations(conn: PlasticConn, repo: str, timeout: int = 900) -> set[int]:
     """Changeset ids that are the destination of a merge link."""
     out: set[int] = set()
@@ -247,7 +280,7 @@ def export_commits_jsonl(
     conn: PlasticConn, repo: str, out_path: Path, *, changes: list[dict[str, Any]], merges: set[int],
     is_bot: Callable[[str, str], bool], max_commits: int = 0, timeout: int = 1800,
     log: logging.Logger | None = None, write_json: Callable[[Path, Any], None] | None = None, details: bool = True,
-    tick: Callable[[int, int, str], None] | None = None,
+    tick: Callable[[int, int, str], None] | None = None, changed: dict[int, list[dict[str, str]]] | None = None,
 ) -> tuple[int, list[dict[str, str]]]:
     """One JSON object per changeset, with its full message and, with ``details``, its file churn.
 
@@ -326,6 +359,8 @@ def export_commits_jsonl(
                 "sha": str(c["change"]), "author_name": name, "author_email": email, "author_date": c["date"],
                 "subject": c["subject"], "message": c["desc"], "is_bot": bool(is_bot(name, email)),
             }
+            if changed and c["change"] in changed:
+                record.update(files_changed=len(changed[c["change"]]), changed_files=changed[c["change"]])
             if details:
                 record.update(files=files, additions=sum(f["additions"] for f in files),
                               deletions=sum(f["deletions"] for f in files))

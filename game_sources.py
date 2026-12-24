@@ -57,7 +57,7 @@ def _attach_files(commits: list[dict[str, Any]], churn_path: Path) -> None:
     with churn_path.open(encoding="utf-8") as fh:
         for line in fh:
             row = json.loads(line)
-            files[int(row["sha"])] = [f["path"].lstrip("/") for f in row.get("files") or []]
+            files[int(row["sha"])] = [f["path"].lstrip("/") for f in row.get("files") or row.get("changed_files") or []]
     for c in commits:
         c.setdefault("files", files.get(c["change"], []))
 
@@ -220,10 +220,15 @@ def read_plastic(
     head = max(on_main)
     steps.start(2, f"Reading the lines changed in the newest {max_commits:,} commits" if max_commits > 0
                 else "Saving commit messages and finding merges")
+    changed: dict[int, list[dict[str, str]]] = {}
+    try:
+        changed = plastic_metrics.changed_files(conn, repo, changes, timeout=timeout, tick=steps.tick)
+    except (plastic_metrics.PlasticError, subprocess.TimeoutExpired):
+        warnings.append("the files each commit changed could not be read, so commits.jsonl lacks them")
     _, merges = plastic_metrics.export_commits_jsonl(
         conn, repo, churn_path, changes=changes, merges=plastic_metrics.merge_destinations(conn, repo), is_bot=is_bot,
         max_commits=max_commits, timeout=timeout, log=log, write_json=write_json, details=max_commits > 0,
-        tick=steps.tick,
+        tick=steps.tick, changed=changed,
     )
     commits = [{k: c[k] for k in ("change", "user", "date", "desc")} for c in changes]
     reviews: int | None = None

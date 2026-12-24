@@ -13,6 +13,7 @@ import stat
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import plastic_metrics as pl
 
@@ -55,6 +56,12 @@ if cmd == "find":
         sys.stdout.write("3" + RS + "\n")
     elif obj == "branch":
         sys.stdout.write("/main" + RS + "\n/main/feat" + RS + "\n")
+    sys.exit(0)
+if cmd == "log":
+    ACTS = {1: [("C", "/src/a.py")], 2: [("A", "/src"), ("C", "/src"), ("A", "/src/b c.py")], 3: [], 4: [("D", "/src/b c.py"), ("M", "/lib.py")]}
+    hi, lo = (int(next(x for x in a if x.startswith(p)).split("cs:")[1].split("@")[0]) for p in ("cs:", "--from="))
+    for i in range(hi, lo, -1):
+        sys.stdout.write(RS + str(i) + "".join(FS + s + p for s, p in ACTS.get(i, [])))
     sys.exit(0)
 if cmd == "diff":
     n = int(a[1].split(":")[1].split("@")[0])
@@ -123,6 +130,14 @@ class TestHistory(PlasticStubCase):
 
     def test_main_branch(self) -> None:
         self.assertEqual(pl.main_branch(self.conn(), "game"), "/main")
+
+    def test_changed_files_come_from_the_log_without_folders(self) -> None:
+        changes = [{"change": n} for n in (4, 3, 2, 1)]
+        want = {1: [{"path": "src/a.py", "action": "modified"}], 2: [{"path": "src/b c.py", "action": "added"}], 3: [],
+                4: [{"path": "lib.py", "action": "moved"}, {"path": "src/b c.py", "action": "deleted"}]}
+        self.assertEqual(pl.changed_files(self.conn(), "game", changes), want)
+        with mock.patch.object(pl, "LOG_CHANGESETS", 3):  # in parts: nothing twice, nothing lost
+            self.assertEqual(pl.changed_files(self.conn(), "game", changes), want)
 
     def test_merge_destinations(self) -> None:
         self.assertEqual(pl.merge_destinations(self.conn(), "game"), {3})

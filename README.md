@@ -73,7 +73,7 @@ The team's own code is protected by these rules:
 
 Folders that were left with the team for these reasons are listed under `review_folders` in `game_loc.json`. To add a library, edit `KNOWN_PACKAGE_DIRS` (game) or `GENERAL_LIBRARY_DIRS` in `game_metrics.py`, in lower case.
 
-The evidence behind each number is in `projects/<name>/`: `game_loc.json` (which rule matched how many lines), `game_history.json` (people and dates), `ai_evidence.json` (rules, paths and commit ids) and `commits.jsonl` (one JSON object per commit: number, author, date, full message and, for Subversion, the files it changed).
+The evidence behind each number is in `projects/<name>/`: `game_loc.json` (which rule matched how many lines), `game_history.json` (people and dates), `ai_evidence.json` (rules, paths and commit ids) and `commits.jsonl` (one JSON object per commit: number, author, date, full message and the files it changed).
 
 ## Start it
 
@@ -88,7 +88,7 @@ Nothing has to be installed first. Pick one:
 
 **In Docker:** the image holds every tool (the Plastic client only on Intel/AMD computers). If Docker is missing, you are asked before it is installed. With Docker in place, `docker compose up -d --build` does the same.
 
-**Lines added and removed per commit** are not read, because neither system's log has them: each commit would need its own slow request. On the command line, `EXTRACT_COMMIT_DETAIL_LIMIT=<number>` reads them for that many of the newest commits (default 0 = none; it used to mean all). They go into `commits.jsonl` and feed one history signal of the AI check, a sudden jump in output. For Plastic they also bring the files each commit changed, which its commit list lacks and the AI check otherwise does without.
+**Lines added and removed per commit** are not read, because neither system's log has them: each commit would need its own slow request. On the command line, `EXTRACT_COMMIT_DETAIL_LIMIT=<number>` reads them for that many of the newest commits (default 0 = none; it used to mean all). They go into `commits.jsonl` and feed one history signal of the AI check, a sudden jump in output.
 
 From the command line:
 
@@ -109,7 +109,7 @@ PLASTIC_PASSWORD=... python game_profiler.py --plastic-server host:8087 --plasti
 
 ## Limits
 
-- Plastic has been tested on a live 11.0.16 server with a username and password, on small projects. Unity's cloud and other logins (LDAP, single sign-on) are untested.
+- Plastic has been tested on a live 11.0.16 server with a username and password, on projects of up to 140,000 lines but only 110 commits. Unity's cloud and other logins (LDAP, single sign-on) are untested.
 - Subversion has been tested on local repositories and one public `https` project without a login, not yet `svn://` or with a login.
 - The style and history limits are provisional. They were checked on two games from before AI tools (both No), not yet on projects known to be AI-written.
 - Pictures and 3D models saved as source code (long lists of numbers) are still counted as handwritten.

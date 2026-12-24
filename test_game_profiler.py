@@ -244,6 +244,9 @@ elif a[0] == "find" and a[1] == "review":
     if os.environ.get("CM_NO_REVIEWS"): sys.exit("unknown object")
     assert "on repository 'game@localhost:8087'" in a, a
     sys.stdout.write("7" + RS + "8" + RS)
+elif a[0] == "log":
+    if os.environ.get("CM_NO_LOG"): sys.exit("unknown option")
+    sys.stdout.write(RS + "2" + FS + "C/Assets/Hero.cs" + RS + "1" + FS + "A/Assets" + FS + "A/Assets/Hero.cs")
 elif a[0] == "diff":
     n = int(a[1].split(":")[1].split("@")[0])
     rows = {1: [("A", "F", "10", "-1", '"/Assets/Hero.cs"', '""')], 2: [("C", "F", "12", "10", '"/Assets/Hero.cs"', '""')]}.get(n, [])

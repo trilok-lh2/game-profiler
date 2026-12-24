@@ -351,11 +351,12 @@ def classify_error(exc: BaseException) -> str:
             "permission denied",
             "access denied",
             "bad credentials",
+            "invalid password",
             "invalid token",
         )
     ):
         return "auth"
-    if "404" in text or "not found" in text or "does not exist" in text:
+    if "404" in text or "not found" in text or "does not exist" in text or "couldn't be found" in text:
         return "not_found"
     if any(
         token in text
