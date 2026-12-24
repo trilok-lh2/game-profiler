@@ -19,7 +19,12 @@ the run. Line counts use ``p4 describe -ds`` (counts only, no diff text); added 
 only when their type is text and their size is under ``P4_PRINT_MAX_BYTES``.
 
 Paths. Depot paths stay in Perforce's escaped form (``%40`` for ``@``) whenever they are given back to ``p4``; paths in
-the measured tree and in the history are unescaped.
+the measured tree and in the history are unescaped. On a case-insensitive server (``caseHandling`` in ``p4 info``)
+every path comparison ignores capitals, and each folder of the measured tree is spelled one way, because the server
+keeps the capitals each file was added with and one folder can come back as ``Source/`` and ``source/``.
+
+Time. Reading the history's file lists and line counts has its own limit (``P4_DETAIL_TIMEOUT``, default the history
+timeout). What does not fit is left out with a warning; the project does not fail.
 """
 from __future__ import annotations
 
@@ -31,11 +36,13 @@ import os
 import re
 import shutil
 import stat
+import string
 import subprocess
 import tempfile
 import threading
 import time
 import uuid
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -50,6 +57,13 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, "").strip() or default)
+    except ValueError:
+        return default
+
+
 # Changelists per ``p4 describe`` call; large enough to amortise the round trip, small enough that one huge
 # changelist does not stall the stream.
 DESCRIBE_BATCH = 40
@@ -60,6 +74,8 @@ P4_PRINT_MAX_BYTES = _env_int("P4_PRINT_MAX_BYTES", 2 * 1024 * 1024)
 # Commands run against the client's server at the same time, for the whole run.
 P4_PARALLEL = max(1, _env_int("P4_PARALLEL", 2))
 SYNC_BATCH = 5000
+# Seconds for the history's file lists and line counts together; 0 = the history timeout the caller passes.
+DETAIL_TIMEOUT = max(0.0, _env_float("P4_DETAIL_TIMEOUT", 0))
 CLIENT_STEM = "lh2-profiler-"
 INTEGRATION_ACTIONS = {"integrate", "branch"}
 # Actions that change no authored lines (a rename keeps its content).
@@ -92,6 +108,7 @@ class P4Conn:
     charset: str = ""  # set by ``connect`` from the server's unicode mode
     ticket: str = field(default="", repr=False)
     client_prefix: str = ""  # put in front of lh2-profiler-<random>, for servers whose triggers require a name pattern
+    case_insensitive: bool = False  # set by ``connect`` from the server's case handling
 
     def env(self) -> dict[str, str]:
         env = {
@@ -156,6 +173,35 @@ def escape(path: str) -> str:
 
 def is_text_type(ftype: str) -> bool:
     return ftype.split("+", 1)[0].lower() in TEXT_TYPES
+
+
+_ASCII_FOLD = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+
+
+def fold_case(path: str) -> str:
+    """Lower-cases ASCII letters only, so a folded path keeps its length and can be sliced like the original. A path
+    that differs only in other letters is not matched, and is then reported as left out, never dropped silently."""
+    return path.translate(_ASCII_FOLD)
+
+
+def canonical_case(paths: Iterable[str]) -> dict[str, str]:
+    """Each path -> the same path with every folder spelled one way: the spelling most files below that folder use
+    (ties: the first in sort order). File names keep their own spelling."""
+    paths = list(paths)
+    votes: dict[str, Counter[str]] = {}
+    for p in paths:
+        parts = p.split("/")[:-1]
+        for i, part in enumerate(parts):
+            votes.setdefault(fold_case("/".join(parts[:i + 1])), Counter())[part] += 1
+    out = {}
+    for p in paths:
+        parts = p.split("/")
+        fixed = []
+        for i in range(len(parts) - 1):
+            seen = votes[fold_case("/".join(parts[:i + 1]))]
+            fixed.append(min(seen, key=lambda s: (-seen[s], s)))
+        out[p] = "/".join([*fixed, parts[-1]])
+    return out
 
 
 # --------------------------------------------------------------------------- the read-only guard
@@ -339,6 +385,7 @@ def connect(conn: P4Conn, log: logging.Logger | None = None, fingerprint: str = 
         raise
     if info.get("unicode") == "enabled" and not conn.charset:
         conn.charset = "utf8"
+    conn.case_insensitive = info.get("caseHandling", "sensitive") == "insensitive"
     if conn.password:
         out = run_p4_text(conn, "login", "-p", stdin=conn.password + "\n", check=False, timeout=30)
         lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
@@ -405,51 +452,68 @@ class Scope:
     branch_parent: str = ""  # without ``branches``: every folder directly below this one is a branch
     mappings: list[Mapping] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    fold: bool = False  # the server ignores capitals in paths
+    tree_case: dict[str, str] = field(default_factory=dict)  # folded tree path -> its spelling in the tree
 
     def label(self) -> str:
         return ", ".join(p + "..." for p in self.history)
+
+    def _f(self, path: str) -> str:
+        return fold_case(path) if self.fold else path
 
     def history_to_tree(self, rel: str) -> str:
         """A history path (relative to ``history_root``, unescaped) -> its path in the measured tree.
 
         Every branch maps to the same tree path, so a change made on a branch is seen on the file it became. A path
         outside the measured part is returned with a NUL prefix, never equal to a real path."""
+        f = self._f
         full = unescape(self.history_root) + rel
         below = None
         if self.branches:
             for prefix in self.branches:
                 up = unescape(prefix)
-                if full.startswith(up):
+                if f(full).startswith(f(up)):
                     below = full[len(up):]
                     break
         else:
             parent = unescape(self.branch_parent)
-            parts = full[len(parent):].split("/", 1) if full.startswith(parent) else []
+            parts = full[len(parent):].split("/", 1) if f(full).startswith(f(parent)) else []
             below = parts[1] if len(parts) == 2 else None
-        if below is None or not below.startswith(self.inner):
+        if below is None or not f(below).startswith(f(self.inner)):
             return "\0outside/" + rel
-        return below[len(self.inner):]
+        tree = below[len(self.inner):]
+        # On a case-insensitive server a branch may spell a folder differently: give the tree's spelling.
+        return self.tree_case.get(fold_case(tree), tree) if self.tree_case else tree
 
     def in_history(self, depot_file: str) -> bool:
-        return any(depot_file.startswith(p) for p in self.history)
+        key = self._f(depot_file)
+        return any(key.startswith(self._f(p)) for p in self.history)
+
+    def mapping_for(self, depot_file: str) -> int:
+        """Index of the view line that decides for this file (a later line overrides an earlier one), -1 for none."""
+        key = self._f(depot_file)
+        return next((j for j in range(len(self.mappings) - 1, -1, -1)
+                     if key.startswith(self._f(self.mappings[j].depot))), -1)
 
     def to_tree(self, depot_file: str) -> str | None:
         """Escaped depot file -> unescaped tree path through the view; None when the view leaves it out."""
-        for m in reversed(self.mappings):
-            if depot_file.startswith(m.depot):
-                return None if m.exclude else m.tree + unescape(depot_file[len(m.depot):])
-        return None
+        j = self.mapping_for(depot_file)
+        if j < 0 or self.mappings[j].exclude:
+            return None
+        m = self.mappings[j]
+        return m.tree + unescape(depot_file[len(m.depot):])
 
     def imports(self) -> dict[str, str]:
         """Stream imports: tree folder -> depot path, for files that come from outside the stream."""
-        own = self.stream + "/" if self.stream else self.path[:-3]
+        own = self._f(self.stream + "/" if self.stream else self.path[:-3])
         return {m.tree: m.depot + "..." for m in self.mappings
-                if not m.exclude and m.tree and not m.depot.startswith(own)}
+                if not m.exclude and m.tree and not self._f(m.depot).startswith(own)}
 
 
 def _depot_type(conn: P4Conn, depot: str) -> str:
+    same = (lambda a, b: fold_case(a) == fold_case(b)) if conn.case_insensitive else (lambda a, b: a == b)
     for r in list_depots(conn):
-        if r["name"] == depot:
+        if same(r["name"], depot):
             return r["type"]
     raise P4Error(f"there is no depot //{depot} on {conn.port} (or no access to it)")
 
@@ -463,15 +527,18 @@ def resolve_scope(conn: P4Conn, path: str, history_path: str = "") -> Scope:
       never widened to a whole depot: when that folder is the depot root, only ``path`` is read and a warning says
       so. A path with no branch-named folder is its own history.
     * ``history_path`` replaces either rule.
+
+    On a case-insensitive server the path may be typed in any capitals; it is compared without them everywhere.
     """
     scope_path = normalize_depot_path(path)
     prefix = scope_path[:-3]
+    f = fold_case if conn.case_insensitive else (lambda x: x)
     parts = prefix[2:].strip("/").split("/")
     depot = parts[0]
     warnings: list[str] = []
     if _depot_type(conn, depot) == "stream":
         streams = {s["stream"]: s for s in list_streams(conn, depot)}
-        chosen = max((s for s in streams if prefix.startswith(s + "/")), key=len, default="")
+        chosen = max((s for s in streams if f(prefix).startswith(f(s + "/"))), key=len, default="")
         if not chosen:
             raise P4Error(f"{scope_path} is in stream depot //{depot} but in none of its streams")
         family = _stream_family(chosen, streams)
@@ -496,8 +563,9 @@ def resolve_scope(conn: P4Conn, path: str, history_path: str = "") -> Scope:
         hist = path_prefix(history_path)
         scope.history_root, scope.history = hist, [hist]
         scope.warnings = [w for w in warnings if not w.startswith(("commits are read", "no branch folder"))]
-        if not prefix.startswith(hist):
+        if not f(prefix).startswith(f(hist)):
             scope.warnings.append(f"the lines path {scope_path} is outside the history path {hist}...")
+    scope.fold = conn.case_insensitive
     return scope
 
 
@@ -549,9 +617,10 @@ def resolve_view(conn: P4Conn, scope: Scope, pin: int) -> None:
         tree = "" if m.group(3) == "..." else unescape(m.group(3)[:-3])
         # The measured part of the stream: keep what lies below ``inner``, re-rooted at it.
         if scope.inner:
-            if scope.inner.startswith(tree):
+            inner, here = scope._f(scope.inner), scope._f(tree)
+            if inner.startswith(here):
                 depot, tree = depot + escape(scope.inner[len(tree):]), ""
-            elif tree.startswith(scope.inner):
+            elif here.startswith(inner):
                 tree = tree[len(scope.inner):]
             else:
                 continue
@@ -606,25 +675,40 @@ def _describe_files(rec: dict[str, str]) -> list[dict[str, Any]]:
     return files
 
 
-def describe_files(conn: P4Conn, changes: list[int], timeout: int = 1800,
-                   log: logging.Logger | None = None) -> dict[int, list[dict[str, Any]]]:
-    """``{change: [{depot, action, type, rev, size}]}`` for every changelist, ``DESCRIBE_MAX_FILES`` files each."""
+def describe_files(
+    conn: P4Conn, changes: list[int], timeout: float = 1800, log: logging.Logger | None = None,
+) -> tuple[dict[int, list[dict[str, Any]]], list[int]]:
+    """``({change: [{depot, action, type, rev, size}]}, changelists not described)``, ``DESCRIBE_MAX_FILES`` files
+    each. Changelists whose ``p4 describe`` does not finish within ``timeout`` (for all of them together) are
+    returned in the second list instead of failing the project."""
     deadline = time.monotonic() + timeout
     batches = [changes[i:i + DESCRIBE_BATCH] for i in range(0, len(changes), DESCRIBE_BATCH)]
 
-    def one(batch: list[int]) -> dict[int, list[dict[str, Any]]]:
-        if time.monotonic() > deadline:
-            raise subprocess.TimeoutExpired("p4 describe", timeout)
-        rows = run_marshal(conn, "describe", "-s", "-m", str(DESCRIBE_MAX_FILES), *map(str, batch), timeout=600)
+    def one(batch: list[int]) -> dict[int, list[dict[str, Any]]] | None:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return None
+        try:
+            rows = run_marshal(conn, "describe", "-s", "-m", str(DESCRIBE_MAX_FILES), *map(str, batch),
+                               timeout=min(600.0, left))
+        except subprocess.TimeoutExpired:
+            return None
         return {int(r["change"]): _describe_files(r) for r in rows if r.get("change")}
 
     out: dict[int, list[dict[str, Any]]] = {}
+    missing: list[int] = []
     with ThreadPoolExecutor(P4_PARALLEL) as pool:
-        for n, part in enumerate(pool.map(one, batches)):
+        for n, (batch, part) in enumerate(zip(batches, pool.map(one, batches))):
+            if part is None:
+                missing.extend(batch)
+                continue
             out.update(part)
             if log is not None and n and n % 50 == 0:
                 log.info("p4: listed the files of %s of %s changelists", f"{n * DESCRIBE_BATCH:,}", f"{len(changes):,}")
-    return out
+    if missing and log is not None:
+        log.warning("p4: the file lists of %s of %s changelists were not read within %ss", f"{len(missing):,}",
+                    f"{len(changes):,}", f"{timeout:g}")
+    return out, missing
 
 
 _HEADER = re.compile(r"^Change (\d+) by ")
@@ -667,17 +751,21 @@ def parse_describe_summary(text: str) -> dict[int, dict[str, list[int]]]:
 def export_commits_jsonl(
     conn: P4Conn, scope: Scope, out_path: Path, *, changes: list[dict[str, Any]],
     files_of: dict[int, list[dict[str, Any]]], is_bot: Callable[[str, str], bool], max_commits: int = 0,
-    timeout: int = 1800, log: logging.Logger | None = None, write_json: Callable[[Path, Any], None] | None = None,
-) -> tuple[int, list[dict[str, str]]]:
+    timeout: float = 1800, log: logging.Logger | None = None, write_json: Callable[[Path, Any], None] | None = None,
+) -> tuple[int, list[dict[str, str]], dict[str, int]]:
     """Per-changelist file churn as JSONL, in the shape of the Subversion and Plastic exporters.
 
-    Returns ``(records written, integration changelists)``. ``changes`` is newest first. Only the history path's
-    files count; paths are relative to ``scope.history_root``. An integration changelist is a merge and carries no
-    file list. Past ``max_commits`` only the newest changelists get line counts."""
+    Returns ``(records written, integration changelists, line-count gaps)``. ``changes`` is newest first. Only the
+    history path's files count; paths are relative to ``scope.history_root``. An integration changelist is a merge
+    and carries no file list. Past ``max_commits`` only the newest changelists get line counts. A changelist without
+    a file list in ``files_of`` gets none. Line counts that are not read within ``timeout`` are left at 0 and counted
+    in the gaps: ``{"counted": changelists asked for, "timed_out": ..., "failed": ...}``."""
     capped = bool(max_commits and len(changes) > max_commits)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + timeout
-    budget = {"left": P4_PRINT_LIMIT, "over_budget": 0, "unreadable": 0, "not_text_or_large": 0, "describe_failed": 0}
+    budget = {"left": P4_PRINT_LIMIT, "over_budget": 0, "unreadable": 0, "not_text_or_large": 0}
+    timed_out: set[int] = set()
+    failed: set[int] = set()
     lock = threading.Lock()
 
     def scoped(change: int) -> list[dict[str, Any]]:
@@ -685,19 +773,24 @@ def export_commits_jsonl(
 
     merges: list[dict[str, str]] = []
     is_merge = {c["change"]: any(f["action"] in INTEGRATION_ACTIONS for f in scoped(c["change"])) for c in changes}
-    detail = [c["change"] for i, c in enumerate(changes) if (not capped or i < max_commits) and not is_merge[c["change"]]]
+    detail = [c["change"] for i, c in enumerate(changes)
+              if (not capped or i < max_commits) and not is_merge[c["change"]] and c["change"] in files_of]
 
     def summary(batch: list[int]) -> dict[int, dict[str, list[int]]]:
-        if time.monotonic() > deadline:
-            raise subprocess.TimeoutExpired("p4 describe", timeout)
+        left = deadline - time.monotonic()
         try:
-            return parse_describe_summary(run_p4_text(conn, "describe", "-ds", *map(str, batch), timeout=600))
-        except (P4Error, subprocess.TimeoutExpired):
+            if left <= 0:
+                raise subprocess.TimeoutExpired("p4 describe", timeout)
+            return parse_describe_summary(run_p4_text(conn, "describe", "-ds", *map(str, batch), timeout=min(600.0, left)))
+        except subprocess.TimeoutExpired:
             with lock:
-                budget["describe_failed"] += len(batch)
-            return {}
+                timed_out.update(batch)
+        except P4Error:
+            with lock:
+                failed.update(batch)
+        return {}
 
-    def lines_of(f: dict[str, Any]) -> tuple[int, int]:
+    def lines_of(change: int, f: dict[str, Any]) -> tuple[int, int]:
         """(additions, deletions) of an added or deleted file: its text, printed, counted in memory."""
         add = f["action"] not in REMOVED_ACTIONS
         rev = f["rev"] if add else f["rev"] - 1
@@ -705,12 +798,16 @@ def export_commits_jsonl(
             with lock:
                 budget["not_text_or_large"] += 1
             return 0, 0
+        left = deadline - time.monotonic()
         with lock:
+            if left <= 0:
+                timed_out.add(change)
+                return 0, 0
             if budget["left"] <= 0:
                 budget["over_budget"] += 1
                 return 0, 0
             budget["left"] -= 1
-        data = run_p4_bytes(conn, "print", "-q", f"{f['depot']}#{rev}")
+        data = run_p4_bytes(conn, "print", "-q", f"{f['depot']}#{rev}", timeout=max(1, int(min(120.0, left))))
         if data is None or len(data) > P4_PRINT_MAX_BYTES:
             with lock:
                 budget["unreadable"] += 1
@@ -730,7 +827,7 @@ def export_commits_jsonl(
             if c["change"] in wanted:
                 for f in scoped(c["change"]):
                     if f["action"] in ("add", "delete"):
-                        printed[(c["change"], f["depot"])] = pool.submit(lines_of, f)
+                        printed[(c["change"], f["depot"])] = pool.submit(lines_of, c["change"], f)
 
         count = 0
         with out_path.open("w", encoding="utf-8") as fh:
@@ -768,19 +865,22 @@ def export_commits_jsonl(
         "capped": capped, "detail_limit": max_commits or None,
         "files_over_print_budget": budget["over_budget"], "files_unreadable": budget["unreadable"],
         "added_or_deleted_files_not_counted": budget["not_text_or_large"],
-        "changelists_describe_failed": budget["describe_failed"],
+        "changelists_without_file_list": sum(1 for c in changes if c["change"] not in files_of),
+        "changelists_line_counts_timed_out": len(timed_out),
+        "changelists_describe_failed": len(failed),
         "note": (
             "Line counts of edited files come from `p4 describe -ds` (counts only). Added and deleted files are "
             "counted with `p4 print` when they are text and under P4_PRINT_MAX_BYTES. Integration changelists are "
             "merges and carry no file list."
         ),
     }
-    if capped or budget["over_budget"] or budget["unreadable"] or budget["describe_failed"]:
+    if (capped or budget["over_budget"] or budget["unreadable"] or timed_out or failed
+            or meta["changelists_without_file_list"]):
         if log is not None:
             log.warning("commits.jsonl: %s", json.dumps(meta))
         if write_json is not None:
             write_json(out_path.parent / "commits_detail_meta.json", meta)
-    return count, merges
+    return count, merges, {"counted": len(detail), "timed_out": len(timed_out), "failed": len(failed)}
 
 
 # --------------------------------------------------------------------------- files at the pin
@@ -794,6 +894,7 @@ class FileRev:
     time: int
     type: str
     size: int = -1
+    synced: str = ""  # where ``p4 sync`` puts it, relative to the tree, when that is not its tree path
 
 
 _TOO_LARGE = re.compile(r"too large|maxresults|maxscanrows|maxlocktime|snapshot|over \d+ (?:rows|files)", re.I)
@@ -813,12 +914,25 @@ def _listing(conn: P4Conn, cmd: tuple[str, ...], prefix: str, rev: str, timeout:
     return rows
 
 
-def list_files(conn: P4Conn, scope: Scope, at: str, timeout: int = 900, sizes: bool = True) -> dict[str, FileRev]:
+def list_files(
+    conn: P4Conn, scope: Scope, at: str, timeout: int = 900, sizes: bool = True, report: dict[str, int] | None = None,
+) -> dict[str, FileRev]:
     """``{tree path: FileRev}`` of every file in the measured view ``@at`` (a changelist or a workspace name).
 
     Deleted files are left out. A numeric ``at`` is capped by an import's own changelist. Sizes come from
-    ``p4 sizes`` at the same revision."""
+    ``p4 sizes`` at the same revision. On a case-insensitive server every folder is spelled one way
+    (``canonical_case``); ``FileRev.synced`` keeps the spelling ``p4 sync`` writes.
+
+    ``report`` is filled with what happened to every file the server listed: ``listed``, ``kept``, ``excluded`` (by
+    an exclusion line of the stream view: expected), ``no_view_line`` (matches no line of the view), ``same_path``
+    (another file already has its tree path) and ``other_line`` (decided by a view line that did not list it)."""
     out: dict[str, FileRev] = {}
+    taken: dict[str, str] = {}  # folded tree path -> tree path, to find two files with one path
+    seen: set[str] = set()
+    placed: set[str] = set()
+    excluded: set[str] = set()
+    unplaced: set[str] = set()
+    clashes: set[str] = set()
     for index, m in enumerate(scope.mappings):
         if m.exclude:
             continue
@@ -833,17 +947,59 @@ def list_files(conn: P4Conn, scope: Scope, at: str, timeout: int = 900, sizes: b
             depot = r.get("depotFile", "")
             if not depot or r.get("action", "") in REMOVED_ACTIONS:
                 continue
+            seen.add(depot)
             # Only the view line that decides for this file (a later line overrides an earlier one).
-            winner = next((j for j in range(len(scope.mappings) - 1, -1, -1)
-                           if depot.startswith(scope.mappings[j].depot)), -1)
+            winner = scope.mapping_for(depot)
+            if winner < 0:
+                unplaced.add(depot)
+                continue
             if winner != index:
+                if scope.mappings[winner].exclude:
+                    excluded.add(depot)
                 continue
             tree = scope.to_tree(depot)
             if tree is None:
+                unplaced.add(depot)
                 continue
+            key = scope._f(tree)
+            if key in taken:
+                if out[taken[key]].depot != depot:
+                    clashes.add(depot)
+                continue
+            taken[key] = tree
+            placed.add(depot)
             out[tree] = FileRev(depot, int(r.get("rev", 0) or 0), int(r.get("change", 0) or 0),
                                 int(r.get("time", 0) or 0), r.get("type", ""), size_of.get(depot, -1))
+    if scope.fold:
+        spelled = canonical_case(out)
+        out = {spelled[t]: FileRev(**{**f.__dict__, "synced": t if spelled[t] != t else ""}) for t, f in out.items()}
+    if report is not None:
+        accounted = placed | excluded | unplaced | clashes
+        report.update(listed=len(seen), kept=len(out), excluded=len(excluded - placed),
+                      no_view_line=len(unplaced - placed), same_path=len(clashes - placed),
+                      other_line=len(seen - accounted))
     return out
+
+
+def listing_problems(path: str, pin: int, report: dict[str, int], fold: bool) -> list[str]:
+    """Warnings for files of the lines path that are not in the measured tree. Raises P4Error when none are left:
+    a project with no files is never measured as zero lines."""
+    listed, kept = report.get("listed", 0), report.get("kept", 0)
+    if not kept:
+        if not listed:
+            hint = "" if fold else "; paths on this server are case-sensitive, so check the capitals"
+            raise P4Error(f"there are no files in {path} at change {pin}{hint}")
+        raise P4Error(f"{path} has {listed:,} files at change {pin}, but none of them could be placed in the "
+                      f"measured tree ({report.get('excluded', 0):,} excluded by the stream view, "
+                      f"{report.get('no_view_line', 0):,} matching no line of the view)")
+    reasons = [f"{report[k]:,} {text}" for k, text in (
+        ("no_view_line", "matched no line of the view"), ("same_path", "had the same path as another file"),
+        ("other_line", "were not listed by the view line that decides for them")) if report.get(k)]
+    if not reasons:
+        return []
+    left_out = sum(report.get(k, 0) for k in ("no_view_line", "same_path", "other_line"))
+    return [f"{left_out:,} of the {listed:,} files of {path} at change {pin} were left out of the measured tree: "
+            + ", ".join(reasons)]
 
 
 def change_details(conn: P4Conn, changes: Iterable[int]) -> dict[int, dict[str, Any]]:
@@ -914,8 +1070,12 @@ def resolve_local_tree(depot_path: str, root: str | Path | None = None, override
     raise P4Error(f"no local folder for {scope}; looked in: " + ", ".join(str(t) for t in tried))
 
 
-def compare_revisions(at_pin: dict[str, FileRev], in_workspace: dict[str, FileRev]) -> dict[str, int]:
-    """How a workspace's have list differs from the files at the pin."""
+def compare_revisions(at_pin: dict[str, FileRev], in_workspace: dict[str, FileRev], fold: bool = False) -> dict[str, int]:
+    """How a workspace's have list differs from the files at the pin (by depot path's tree path, without capitals
+    when ``fold``)."""
+    if fold:
+        at_pin = {fold_case(k): v for k, v in at_pin.items()}
+        in_workspace = {fold_case(k): v for k, v in in_workspace.items()}
     return {
         "other_revision": sum(1 for p, f in at_pin.items() if p in in_workspace and in_workspace[p].rev != f.rev),
         "missing": sum(1 for p in at_pin if p not in in_workspace),
@@ -1070,6 +1230,22 @@ def download(
                 left = max(1, int(deadline - time.monotonic()))
                 for _ in iter_marshal(conn, "sync", "-p", "-q", client=client, xfile=str(listing), timeout=left, log=log):
                     pass
+        # On a case-insensitive server ``p4 sync`` writes each file with its own stored capitals, so one folder can
+        # arrive as several: move each file to its tree path, where every folder is spelled one way.
+        moved = False
+        for rel in wanted:
+            src_rel = files[rel].synced
+            if not src_rel or src_rel == rel:
+                continue
+            src, dst = dest / src_rel, dest / rel
+            if src.exists() and not (dst.exists() and os.path.samefile(src, dst)):
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(src, dst)
+                moved = True
+        if moved:
+            for root, _dirs, _names in sorted(os.walk(dest), key=lambda w: -len(w[0])):
+                if root != str(dest) and not os.listdir(root):
+                    os.rmdir(root)
         keep = set(wanted)
         for rel in files:
             if rel in keep:

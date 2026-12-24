@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -323,7 +324,8 @@ def read_p4(
     p4_metrics.resolve_view(conn, scope, pin)
     log.info("p4 %s: pinned at change %s; lines from %s, commits from %s", path, pin, scope.stream or scope.path,
              scope.label())
-    at_pin = p4_metrics.list_files(conn, scope, str(pin))
+    listing: dict[str, int] = {}
+    at_pin = p4_metrics.list_files(conn, scope, str(pin), report=listing)
     record: dict[str, Any] = {"lines_path": scope.path, "stream": scope.stream, "history_paths": [p + "..." for p in scope.history],
                               "imports": scope.imports()}
 
@@ -333,26 +335,36 @@ def read_p4(
         workspace = str(info.get("workspace") or "")
         if workspace:
             have = p4_metrics.list_files(conn, scope, workspace, sizes=False)
-            diff = p4_metrics.compare_revisions(at_pin, have)
+            diff = p4_metrics.compare_revisions(at_pin, have, scope.fold)
             if any(diff.values()):
                 own = [m.depot for m in scope.mappings if not m.exclude]
                 ws_change = p4_metrics.latest_change(conn, own, at=workspace)
                 behind = None
                 if 0 < ws_change < pin:
                     p4_metrics.resolve_view(conn, scope, ws_change)
-                    behind = p4_metrics.list_files(conn, scope, str(ws_change))
-                    if any(p4_metrics.compare_revisions(behind, have).values()):
+                    behind_listing: dict[str, int] = {}
+                    behind = p4_metrics.list_files(conn, scope, str(ws_change), report=behind_listing)
+                    if any(p4_metrics.compare_revisions(behind, have, scope.fold).values()):
                         behind = None
                         p4_metrics.resolve_view(conn, scope, pin)
                 if behind is not None:
                     warnings.append(f"the workspace {workspace} is at change {ws_change}, behind change {pin}; "
                                     f"everything is measured as of change {ws_change}")
-                    pin, at_pin = ws_change, behind
+                    pin, at_pin, listing = ws_change, behind, behind_listing
                     diff = {}
                 else:
                     warnings.append(f"the workspace {workspace} differs from change {pin}: {diff['other_revision']} files "
                                     f"at another revision, {diff['missing']} missing, {diff['extra']} not in the change")
             record["workspace_check"] = {"workspace": workspace, **diff}
+        if scope.fold:
+            # The folder holds the files with whatever capitals its machine gave them: use those.
+            on_disk = {}
+            for root, dirs, names in os.walk(tree):
+                dirs[:] = [d for d in dirs if not d.startswith(".p4")]
+                for name in names:
+                    rel = os.path.relpath(os.path.join(root, name), tree).replace(os.sep, "/")
+                    on_disk.setdefault(p4_metrics.fold_case(rel), rel)
+            at_pin = {on_disk.get(p4_metrics.fold_case(rel), rel): f for rel, f in at_pin.items()}
         disk = p4_metrics.compare_sizes(tree, at_pin)
         record["folder_check"] = disk
         if disk["missing"] or disk["size_differs"]:
@@ -362,22 +374,53 @@ def read_p4(
             warnings.append(f"the local folder was compared with change {pin} by file names and sizes only, so it is "
                             "not fully verified; give the workspace name to compare every file's revision")
 
+    warnings.extend(p4_metrics.listing_problems(scope.path, pin, listing, scope.fold))
+    record["listing"] = listing
+    if scope.fold:
+        scope.tree_case = {p4_metrics.fold_case(rel): rel for rel in at_pin}
+
     log.info("p4 %s: reading the history of %s up to change %s", path, scope.label(), pin)
     changes = p4_metrics.history_changes(conn, scope, pin, timeout=timeout, log=log)
-    files_of = p4_metrics.describe_files(conn, [c["change"] for c in changes], timeout=timeout, log=log)
+    # File lists and line counts share one time limit; what does not fit is left out with a warning.
+    detail_timeout = p4_metrics.DETAIL_TIMEOUT or timeout
+    started = time.monotonic()
+    files_of, undescribed = p4_metrics.describe_files(conn, [c["change"] for c in changes], timeout=detail_timeout,
+                                                      log=log)
+    limit = f"P4_DETAIL_TIMEOUT, {detail_timeout:g}s"
+    complete = "LoC, the commit count, contributors and the development period are complete"
 
     def rel_paths(change: int, removed: bool = True) -> list[str]:
         return [p4_metrics.unescape(f["depot"][len(scope.history_root):]) for f in files_of.get(change, [])
                 if scope.in_history(f["depot"]) and (removed or f["action"] not in p4_metrics.REMOVED_ACTIONS)]
 
+    unknown = set(undescribed)
+    if undescribed:
+        warnings.append(
+            f"the file lists of {len(undescribed):,} of {len(changes):,} changelists could not be read within the time "
+            f"limit ({limit}): their files, line counts and merges are missing, so the AI evidence from commits is "
+            "incomplete" + ("" if scope.inner else f"; {complete}"))
     if scope.inner:
-        # Only part of a branch is measured: other parts' commits are not this project's.
-        changes = [c for c in changes if len(files_of.get(c["change"], [])) >= p4_metrics.DESCRIBE_MAX_FILES
+        # Only part of a branch is measured: other parts' commits are not this project's. A changelist without a
+        # file list cannot be checked, so it is kept.
+        changes = [c for c in changes if c["change"] in unknown
+                   or len(files_of.get(c["change"], [])) >= p4_metrics.DESCRIBE_MAX_FILES
                    or any(not scope.history_to_tree(p).startswith("\0") for p in rel_paths(c["change"]))]
-    _, merges = p4_metrics.export_commits_jsonl(
+        if undescribed:
+            warnings.append(
+                f"only part of the branch is measured ({scope.inner.rstrip('/')}), and {len(undescribed):,} changelists "
+                "could not be checked for files in it, so all of them are counted: the commit count may be too high, "
+                "and the contributors and development period may include other parts of the branch; LoC is complete")
+    left = max(0.0, detail_timeout - (time.monotonic() - started))
+    _, merges, gaps = p4_metrics.export_commits_jsonl(
         conn, scope, churn_path, changes=changes, files_of=files_of, is_bot=is_bot, max_commits=max_commits,
-        timeout=timeout, log=log, write_json=write_json,
+        timeout=left, log=log, write_json=write_json,
     )
+    if gaps["timed_out"] or gaps["failed"]:
+        parts = [f"{n:,} {why}" for n, why in ((gaps["timed_out"], "ran out of time"), (gaps["failed"], "failed on the "
+                 "server")) if n]
+        warnings.append(f"the line counts of {gaps['timed_out'] + gaps['failed']:,} of {gaps['counted']:,} changelists "
+                        f"are missing ({', '.join(parts)}; {limit}), so the AI evidence from commit sizes is "
+                        f"incomplete; {complete}")
     commits = [{**{k: c[k] for k in ("change", "user", "date", "desc")}, "files": rel_paths(c["change"], removed=False)}
                for c in changes]
 
