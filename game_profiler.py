@@ -1157,9 +1157,11 @@ def main() -> int:
 
     vcs = all_targets[0].vcs
     if vcs == "svn" and not svn_metrics.svn_available():
-        raise SystemExit("The `svn` command is not on PATH (apt install subversion, or brew install subversion).")
+        raise SystemExit("The `svn` command is missing. Close the profiler and start it with run.bat, run.sh or run.command, "
+                         "which set it up.")
     if vcs == "plastic" and not plastic_metrics.cm_available():
-        raise SystemExit("The `cm` command is not on PATH "
+        raise SystemExit("The `cm` command (Plastic client) is missing. Start run.bat, run.sh or run.command with "
+                         "SETUP_PLASTIC=1 to install it "
                          "(https://docs.unity.com/en-us/unity-version-control/uvcs-cli/version-control-cli).")
     if not shutil.which("scc"):
         raise SystemExit("The `scc` command is not on PATH (https://github.com/boyter/scc).")

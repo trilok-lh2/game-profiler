@@ -57,17 +57,18 @@ The evidence behind each number is in `projects/<name>/`: `game_loc.json` (which
 
 ## Start it
 
-With Docker, which includes everything (the Plastic client only on Intel/AMD computers):
+Nothing has to be installed first. Pick one:
 
-```bash
-docker compose up -d --build
-```
+| | Windows | macOS | Linux | Opens on |
+|---|---|---|---|---|
+| Directly | `run.bat` | `run.command` | `./run.sh` | <http://127.0.0.1:8766> |
+| In Docker | `run-docker.bat` | `run-docker.command` | `./run-docker.sh` | <http://localhost:8767> |
 
-Then open <http://localhost:8767>.
+**Directly:** the first start downloads what is missing (Python, `scc`, `svn`) into `.tools`, without admin rights. Plastic needs Unity's client (`cm`), which is large and asks for admin rights, so you are asked first. A "no" is remembered in `.tools/no-plastic`; delete that file to be asked again. `SETUP_PLASTIC=1` installs it without the question, `SETUP_PLASTIC=0` never asks. On Linux this works on Debian and Ubuntu (Intel/AMD); elsewhere use Docker.
+
+**In Docker:** the image holds every tool (the Plastic client only on Intel/AMD computers). If Docker is missing, you are asked before it is installed. With Docker in place, `docker compose up -d --build` does the same.
 
 **Newest commits to read in detail** on the page (default 1000) sets how many commits get lines added and removed; every other number always covers the whole history. On the command line it is `EXTRACT_COMMIT_DETAIL_LIMIT`.
-
-Without Docker, run `./run.sh` (Windows: `run.bat`) and open <http://127.0.0.1:8766>. The first start sets up Python packages and `scc`. You need `svn` for Subversion and `cm` for Plastic.
 
 From the command line:
 
