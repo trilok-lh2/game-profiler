@@ -558,6 +558,10 @@ class Rules:
             for engine, d in projects for out in ENGINE_OUTPUT_DIRS.get(engine, ())
         }
         self._has_unreal = any(e == "Unreal" for e, _ in projects)
+        # {Unreal project folder + "/": names (lower case) of the plugins its .uproject lists with a MarketplaceURL}
+        self._uproject_market = {
+            (d.lower() + "/") if d else "": self._marketplace_in_uproject(tree / d) for e, d in projects if e == "Unreal"
+        }
 
     def _component_root(self, root: str) -> bool:
         low = root.lower()
@@ -714,7 +718,31 @@ class Rules:
         return verdict
 
     @staticmethod
-    def _manifest_verdict(folder: Path) -> str | None:
+    def _marketplace_in_uproject(folder: Path) -> set[str]:
+        """The plugins a .uproject in ``folder`` lists with a MarketplaceURL, by lower-case name."""
+        out: set[str] = set()
+        try:
+            names = sorted(n for n in os.listdir(folder) if n.lower().endswith(".uproject"))
+        except OSError:
+            return out
+        for name in names:
+            try:
+                data = json.loads(read_text(folder / name, limit=1_000_000) or "{}")
+            except json.JSONDecodeError:
+                continue
+            plugins = data.get("Plugins") if isinstance(data, dict) else None
+            for entry in plugins if isinstance(plugins, list) else []:
+                if isinstance(entry, dict) and str(entry.get("MarketplaceURL") or "").strip():
+                    out.add(str(entry.get("Name") or "").strip().lower())
+        out.discard("")
+        return out
+
+    def _listed_in_uproject(self, rel_folder: str, plugin: str) -> bool:
+        """Is the plugin in ``rel_folder`` inside an Unreal project whose .uproject lists it with a MarketplaceURL?"""
+        low = rel_folder.lower() + "/"
+        return any(low.startswith(prefix) and plugin.lower() in names for prefix, names in self._uproject_market.items())
+
+    def _manifest_verdict(self, folder: Path) -> str | None:
         """None: no manifest here, look higher. "": a manifest that does not name an outside publisher."""
         try:
             names = os.listdir(folder)
@@ -734,6 +762,8 @@ class Rules:
                 return "outside Unity package" if str(data.get("name") or "").startswith(UNITY_PACKAGE_PREFIXES) else ""
             if str(data.get("MarketplaceURL") or data.get("FabURL") or "").strip():
                 return "marketplace plugin"
+            if self._listed_in_uproject(folder.relative_to(self.tree).as_posix(), name[: -len(".uplugin")]):
+                return "marketplace plugin in the .uproject"
             return "vendor plugin" if UPLUGIN_VENDORS.search(str(data.get("CreatedBy") or "")) else ""
         return None
 

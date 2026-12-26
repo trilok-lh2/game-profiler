@@ -274,6 +274,25 @@ class TestBuckets(TreeCase):
         self.assertEqual(made, {"Game/Intermediate/Build/x.cpp", "Game/Source/Game/Hero.generated.h"})
         self.assertEqual(got["Game/Plugins/Own/Source/o.cpp"][0], gm.HANDWRITTEN)
 
+    def test_unreal_marketplace_plugin_named_in_the_uproject(self) -> None:
+        """The .uproject's plugin list can hold the MarketplaceURL that the plugin's own .uplugin lacks."""
+        self.put("Game/Game.uproject", json.dumps({"EngineAssociation": "5.3", "Plugins": [
+            {"Name": "ShopTools", "Enabled": True, "MarketplaceURL": "com.epicgames.launcher://ue/marketplace/product/1"},
+            {"Name": "OwnTools", "Enabled": True},
+            {"Name": "Empty", "Enabled": True, "MarketplaceURL": ""},
+        ]}, indent="\t"))
+        for name in ("ShopTools", "OwnTools", "Empty"):
+            self.put(f"Game/Plugins/{name}/{name}.uplugin", json.dumps({"CreatedBy": "Someone"}))
+            self.put(f"Game/Plugins/{name}/Source/{name}/x.cpp", "int a;\n")
+        self.put("Other/ShopTools/ShopTools.uplugin", json.dumps({"CreatedBy": "Someone"}))  # not inside the project
+        self.put("Other/ShopTools/x.cpp", "int a;\n")
+        _, got = self.run_it()
+        self.assertEqual(got["Game/Plugins/ShopTools/Source/ShopTools/x.cpp"],
+                         (gm.THIRD_PARTY, "marketplace plugin in the .uproject"))
+        for path in ("Game/Plugins/OwnTools/Source/OwnTools/x.cpp", "Game/Plugins/Empty/Source/Empty/x.cpp",
+                     "Other/ShopTools/x.cpp"):
+            self.assertEqual(got[path][0], gm.HANDWRITTEN, path)
+
     def test_asset_store_meta(self) -> None:
         self.unity()
         self.put("Assets/Pack/a.cs")
