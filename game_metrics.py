@@ -185,7 +185,7 @@ KNOWN_PACKAGE_DIRS = {
     "corgiengine", "topdownengine", "infiniterunnerengine", "behaviordesigner", "emerald ai", "nodecanvas",
     "flowcanvas", "paradoxnotion", "xnode", "naninovel", "articy", "ingamedebugconsole", "srdebugger", "stompyrobot",
     "tayx", "lunarconsole", "loxodon", "xlua", "tolua", "sluaunity", "hybridclr", "ilruntime", "opencvforunity",
-    "probuilder", "progrids", "polybrush",
+    "probuilder", "progrids", "polybrush", "procore",
     # Unity: visuals, terrain and animation
     "microsplat", "megasplat", "crestocean", "stylizedwater2", "stylized water 2", "cozy weather", "weathermaker",
     "weather maker", "enviro3", "curvysplines", "dreamteck", "bansheegz", "easyroads3d", "meshbaker", "gpuinstancer",

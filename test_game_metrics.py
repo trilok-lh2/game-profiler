@@ -365,6 +365,16 @@ class TestBuckets(TreeCase):
         self.assertEqual(got["Assets/Asset_Store/Ours/Team.cs"], (gm.HANDWRITTEN, "own namespace in a library folder"))
         self.assertEqual(got["Assets/Asset Store/Signed/s.cs"], (gm.HANDWRITTEN, "the team's copyright line"))
 
+    def test_procore_folder(self) -> None:
+        self.unity()
+        self.put("Assets/ProCore/QuickBrush/Editor/qb_Point.cs")
+        self.put("Assets/Tools/ProCore/ProGroups/groups_AboutWindow.cs")
+        self.put("Assets/Scripts/ProCoreLoader.cs")  # a file, not the folder
+        _, got = self.run_it()
+        self.assertEqual(got["Assets/ProCore/QuickBrush/Editor/qb_Point.cs"], (gm.THIRD_PARTY, "known package folder"))
+        self.assertEqual(got["Assets/Tools/ProCore/ProGroups/groups_AboutWindow.cs"][0], gm.THIRD_PARTY)
+        self.assertEqual(got["Assets/Scripts/ProCoreLoader.cs"][0], gm.HANDWRITTEN)
+
     def test_asset_store_licence_type_in_meta(self) -> None:
         """Older editors write the store licence type instead of AssetOrigin; Free and Pro say nothing."""
         self.unity()
