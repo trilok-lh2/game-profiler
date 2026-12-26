@@ -556,9 +556,28 @@ class TestPeopleByEmail(unittest.TestCase):
         out = self.summary(*[(n, "morden@noxhub.example") for n in names])
         self.assertEqual(out["contributor_count"], 4)
         self.assertEqual(out["warnings"], [
-            '4 names use the email address morden@noxhub.example ("J", "Joshua (MordenTral) Statzer", "morden", '
-            '"mordentral"): more than 3, so it is taken for a shared address and they are counted as different people'])
+            '4 names use one email address ("J", "Joshua (MordenTral) Statzer", "morden", "mordentral"): more than 3, '
+            "so it is taken for a shared address and they are counted as different people"])
         self.assertEqual(self.summary(*[(n, "morden@noxhub.example") for n in names[:3]])["contributor_count"], 1)
+
+    def test_no_address_is_written_out(self) -> None:
+        names = ["Joshua (MordenTral) Statzer", "J", "mordentral", "morden"]
+        rows = [{"user": n, "email": "morden@noxhub.example", "date": ""} for n in names]
+        rows += [{"user": "ann@studio.example", "email": "ann@studio.example", "date": ""},  # an account named by address
+                 {"user": "ann@home.example", "email": "", "date": ""},
+                 {"user": "Bob <bob@studio.example>", "email": "", "date": ""},  # an author string that did not parse
+                 {"user": "build@studio.example", "email": "", "date": ""}]
+        out = gm.history_summary(rows, lambda n, e: False)
+        self.assertEqual(out["contributor_count"], 7)  # the addresses still tell people apart
+        self.assertNotIn("@", json.dumps(out))
+        self.assertEqual(sorted(p["name"] for p in out["contributors"] + out["automated"]),
+                         ["Bob <bob>", "J", "Joshua (MordenTral) Statzer", "ann", "ann", "build", "morden", "mordentral"])
+
+    def test_hide_email(self) -> None:
+        self.assertEqual(gm.hide_email("alice@x.io"), "alice")
+        self.assertEqual(gm.hide_email("Smashery@smashery-pc"), "Smashery")
+        self.assertEqual(gm.hide_email("STUDIO\\bob"), "STUDIO\\bob")
+        self.assertEqual(gm.hide_email("J. D. Bartlett"), "J. D. Bartlett")
 
     def test_machines_are_not_joined_to_people(self) -> None:
         out = gm.history_summary([{"user": "Ann", "email": "ann@studio.example", "date": ""},

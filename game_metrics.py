@@ -1065,6 +1065,13 @@ SHARED_EMAIL = re.compile(
     re.I,
 )
 MAX_NAMES_PER_EMAIL = 3  # an address used by more names than this is shared (a team or a placeholder), not one person
+EMAIL_IN_TEXT = re.compile(r"([^\s<>@\"'(),;:]+)@[^\s<>@\"'(),;:]+")
+
+
+def hide_email(name: str) -> str:
+    """An account or author name as it may be written out: any email address in it becomes the part before the @.
+    Addresses are only read to tell people apart; no output file, log or warning holds one."""
+    return EMAIL_IN_TEXT.sub(r"\1", name)
 
 
 def joinable_email(email: str) -> str:
@@ -1096,10 +1103,9 @@ def _join_by_email(people: dict[str, dict[str, Any]], emails: dict[str, set[str]
         if len(keys) < 2:
             continue
         if len(keys) > MAX_NAMES_PER_EMAIL:
-            shown = ", ".join(f'"{people[k]["name"]}"' for k in sorted(keys))
-            warnings.append(f"{len(keys)} names use the email address {email} ({shown}): more than "
-                            f"{MAX_NAMES_PER_EMAIL}, so it is taken for a shared address and they are counted as "
-                            "different people")
+            shown = ", ".join(f'"{n}"' for n in sorted(people[k]["name"] for k in keys))
+            warnings.append(f"{len(keys)} names use one email address ({shown}): more than {MAX_NAMES_PER_EMAIL}, so it "
+                            "is taken for a shared address and they are counted as different people")
             continue
         first, *rest = sorted(keys)
         for key in rest:
@@ -1131,7 +1137,7 @@ def history_summary(
             unknown += 1
         else:
             key = person_key(name)
-            entry = people.setdefault(key, {"name": name, "commits": 0,
+            entry = people.setdefault(key, {"name": hide_email(name), "commits": 0,
                                             "automated": bool(is_bot(name, "")) or bool(BUILD_ACCOUNT.search(name))})
             entry["commits"] += 1
             email = joinable_email(c.get("email") or "")

@@ -36,6 +36,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
+import game_metrics
+
 HG_VERSION = "7.2.6"  # requirements-hg.txt
 # The pinned Mercurial of the profiler's own Python, never another hg on PATH; -I keeps PYTHONPATH and the current
 # folder out of it.
@@ -812,7 +814,7 @@ def export_commits_jsonl(
             name = names.get(c.author, c.author)
             files = rows[rev]
             record = {
-                "sha": str(rev), "node": c.node, "author_name": name, "author_email": "", "author_date": c.date,
+                "sha": str(rev), "node": c.node, "author_name": game_metrics.hide_email(name), "author_email": "", "author_date": c.date,
                 "subject": c.desc.split("\n", 1)[0], "message": c.desc, "is_bot": bool(is_bot(name, "")),
             }
             added = set(c.added)

@@ -49,6 +49,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
+import game_metrics
+
 
 def _env_int(name: str, default: int) -> int:
     try:
@@ -879,7 +881,7 @@ def export_commits_jsonl(
                 name = c["user"] or "(unknown)"
                 files: list[dict[str, Any]] = []
                 if is_merge[c["change"]]:
-                    merges.append({"sha": str(c["change"]), "date": c["date"], "author": name, "subject": c["subject"],
+                    merges.append({"sha": str(c["change"]), "date": c["date"], "author": game_metrics.hide_email(name), "subject": c["subject"],
                                    "kind": "integration"})
                 elif c["change"] in wanted:
                     diff = counts.get(c["change"], {})
@@ -895,7 +897,7 @@ def export_commits_jsonl(
                         files.append({"path": rel, "additions": add, "deletions": dele})
                     files.sort(key=lambda x: x["path"])
                 record = {
-                    "sha": str(c["change"]), "author_name": name, "author_email": "", "author_date": c["date"],
+                    "sha": str(c["change"]), "author_name": game_metrics.hide_email(name), "author_email": "", "author_date": c["date"],
                     "subject": c["subject"], "message": c["desc"], "is_bot": bool(is_bot(name, "")),
                 }
                 changed = [{"path": unescape(f["depot"][len(scope.history_root):]), "action": _action_word(f["action"])}

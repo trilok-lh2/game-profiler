@@ -155,8 +155,9 @@ FIELD_SOURCES = {
     "contributor_count": "Different account names, ignoring case. Names that share an email address count as one person "
     "(Mercurial: the address in the author; Perforce: the Email of the user account; Subversion and Plastic: not joined), "
     "but never on an empty, noreply, localhost, build or other shared address, nor on one used by more than 3 names "
-    "(a warning names it). Build and bot accounts, and Perforce service and operator accounts, are left out and listed "
-    "in game_history.json.",
+    "(a warning lists the names). No output holds an author's or account's email address: an account named by its "
+    "address is shown by the part before the @. Build and bot accounts, and Perforce service and operator accounts, "
+    "are left out and listed in game_history.json.",
     "development_period": "First to last commit date (UTC). Mercurial: the \"update tags\" commits that hg convert makes "
     "(as convert-repo, on the day of the conversion) are left out; they still count as commits.",
     "vibe_coded": "Yes = one direct trace or a tool file (CLAUDE.md, .cursor) of an AI tool, or two "

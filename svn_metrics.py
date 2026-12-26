@@ -30,6 +30,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 from urllib.parse import quote, unquote, urlsplit
 
+import game_metrics
+
 DIFF_WORKERS = 6
 ACTIONS = {"A": "added", "M": "modified", "D": "deleted", "R": "replaced"}
 MERGE_PATHS_MAX = 5  # paths of one revision looked at: a merge is recorded on its target, not on every file
@@ -284,10 +286,10 @@ def export_commits_jsonl(
                             key=lambda f: f["path"],
                         )
             if merge:
-                merges.append({"sha": str(c["change"]), "date": c["date"], "author": name,
+                merges.append({"sha": str(c["change"]), "date": c["date"], "author": game_metrics.hide_email(name),
                                "subject": c["subject"], "kind": "copy" if is_layout_copy(c) else "merge"})
             record = {
-                "sha": str(c["change"]), "author_name": name, "author_email": "", "author_date": c["date"],
+                "sha": str(c["change"]), "author_name": game_metrics.hide_email(name), "author_email": "", "author_date": c["date"],
                 "subject": c["subject"], "message": c["desc"], "is_bot": bool(is_bot(name, "")),
             }
             changed = [{"path": p["path"], "action": ACTIONS.get(p["action"], p["action"])} for p in c["paths"] if p["kind"] != "dir"]

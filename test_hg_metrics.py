@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zipfile
 from pathlib import Path
 
 import game_metrics
@@ -431,6 +432,63 @@ class DefaultRunTests(unittest.TestCase):
             self.assertEqual(records["2"]["changed_files"], [{"path": "Assets/Scripts/Player.cs", "action": "modified"}])
             self.assertEqual((records["1"]["files_changed"], records["1"]["changed_files"][0]["action"]), (1, "added"))
             self.assertEqual(records["5"]["message"], "merge dev")
+
+
+@unittest.skipUnless(HAVE_HG and HAVE_SCC, "Mercurial (requirements-hg.txt) or scc not installed")
+class NoAddressInOutputTests(unittest.TestCase):
+    """Author addresses are read to tell people apart, but no output file, log or zip entry holds one."""
+
+    AUTHORS = ["Joshua (MordenTral) Statzer <morden@noxhub.example>", "J <morden@noxhub.example>",
+               "mordentral <morden@noxhub.example>", "morden <morden@noxhub.example>",  # 4 names: a shared address
+               "Gavin Clayton <gav@studio.example>", "Interkarma <gav@studio.example>",  # one person
+               "solo@lone.example", "Smashery@smashery-pc", "Broken <half@open.example", ALICE]
+    TYPED = "typed.by.hand@message.example"  # an address a person wrote in a commit message: not an author field
+
+    def test_no_author_address_anywhere(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d) / "people-game"
+            repo.mkdir()
+            hg(repo, "init")
+            write(repo, "ProjectSettings/ProjectVersion.txt", "m_EditorVersion: 2022.3.10f1\n")
+            for i, user in enumerate(self.AUTHORS):
+                write(repo, f"Assets/Scripts/F{i}.cs", f"class F{i} {{ int x; }}\n")
+                commit(repo, f"c{i}" + (f" (thanks {self.TYPED})" if i == 0 else ""), user, f"2024-01-{i + 1:02d}")
+            out = Path(d) / "out"
+            proc = run_cli(out, "--hg-repo", str(repo))
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            run, rows = result(out)
+            self.assertEqual(rows[0]["contributor_count"], "9")  # 10 names, Gavin Clayton = Interkarma
+            self.assertIn('4 names use one email address ("J", "Joshua (MordenTral) Statzer", "morden", "mordentral")',
+                          rows[0]["warnings"])
+            addresses = {hgm.split_author(a)[1] or a for a in self.AUTHORS} | {"half@open.example"}
+            texts = {"stdout": proc.stdout, "stderr": proc.stderr}
+            for path in out.rglob("*"):
+                if path.is_file() and path.suffix == ".zip":
+                    with zipfile.ZipFile(path) as zf:
+                        texts.update({f"{path.name}!{n}": zf.read(n).decode("utf-8", "replace") for n in zf.namelist()
+                                      if not n.endswith(".xlsx")})
+                        texts.update({f"{path.name}!{n} (cells)": xlsx_text(zf.read(n)) for n in zf.namelist()
+                                      if n.endswith(".xlsx")})
+                elif path.is_file():
+                    texts[str(path)] = (xlsx_text(path.read_bytes()) if path.suffix == ".xlsx"
+                                        else path.read_text(encoding="utf-8", errors="replace"))
+            self.assertTrue(any(n.endswith("extract.log") for n in texts) and any(".zip!" in n for n in texts))
+            typed_seen = False
+            for name, text in texts.items():
+                if name.endswith("commits.jsonl"):
+                    records = [json.loads(line) for line in text.splitlines()]
+                    typed_seen = typed_seen or any(self.TYPED in r["message"] for r in records)
+                    text = json.dumps([{k: v for k, v in r.items() if k not in ("message", "subject")} for r in records])
+                for address in addresses:
+                    self.assertNotIn(address.casefold(), text.casefold(), f"{address} in {name}")
+            self.assertTrue(typed_seen)  # messages are kept as typed
+
+
+def xlsx_text(data: bytes) -> str:
+    """Every XML part of a workbook, as text (shared strings hold the cells' text)."""
+    import io
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        return "\n".join(zf.read(n).decode("utf-8", "replace") for n in zf.namelist() if n.endswith(".xml"))
 
 
 @unittest.skipUnless(HAVE_HG and HAVE_SCC, "Mercurial (requirements-hg.txt) or scc not installed")

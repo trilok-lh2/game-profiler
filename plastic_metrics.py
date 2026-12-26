@@ -32,6 +32,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+import game_metrics
+
 PLASTIC_LINES_LIMIT = int(os.environ.get("PLASTIC_LINES_LIMIT", "50000"))
 PLASTIC_CAT_MAX_BYTES = int(os.environ.get("PLASTIC_CAT_MAX_BYTES", str(2 * 1024 * 1024)))
 LINES_WORKERS = 8
@@ -340,7 +342,7 @@ def export_commits_jsonl(
             name, email = identity(c["user"])
             is_merge = c["change"] in merges
             if is_merge:
-                merge_rows.append({"sha": str(c["change"]), "date": c["date"], "author": name,
+                merge_rows.append({"sha": str(c["change"]), "date": c["date"], "author": game_metrics.hide_email(name),
                                    "subject": c["subject"], "kind": "merge"})
             files: list[dict[str, Any]] = []
             if details and not is_merge and (not capped or i < max_commits):
@@ -356,7 +358,7 @@ def export_commits_jsonl(
                     files.append({"path": it["path"], "additions": add, "deletions": dele})
                 files.sort(key=lambda x: x["path"])
             record = {
-                "sha": str(c["change"]), "author_name": name, "author_email": email, "author_date": c["date"],
+                "sha": str(c["change"]), "author_name": game_metrics.hide_email(name), "author_email": "", "author_date": c["date"],
                 "subject": c["subject"], "message": c["desc"], "is_bot": bool(is_bot(name, email)),
             }
             if changed and c["change"] in changed:
