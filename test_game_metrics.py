@@ -365,6 +365,22 @@ class TestBuckets(TreeCase):
         self.assertEqual(got["Assets/Asset_Store/Ours/Team.cs"], (gm.HANDWRITTEN, "own namespace in a library folder"))
         self.assertEqual(got["Assets/Asset Store/Signed/s.cs"], (gm.HANDWRITTEN, "the team's copyright line"))
 
+    def test_mono_runtime_in_a_built_unity_game(self) -> None:
+        aspx = '<%@ Page Language="C#" %>\n<html>\n<body>\n<% int a = 1; %>\n</body>\n</html>\n'
+        self.put("Build/MyGame_Data/Mono/etc/mono/2.0/DefaultWsdlHelpGenerator.aspx", aspx)
+        self.put("Finished Prototype/VRMap_Data/Mono/etc/mono/4.0/x.cs")
+        self.put("Assets/Mono/Own.cs")  # no built game around it
+        self.put("Assets/Data/Mono/Own.cs")  # "Data" is not "<name>_Data"
+        self.put("Build/MyGame_Data/Scripts/Own.cs")  # not under Mono
+        self.put("Build/MyGame_Data/Monolith/Own.cs")  # the whole folder name only
+        _, got = self.run_it()
+        rule = (gm.THIRD_PARTY, "Unity's Mono runtime in a built game")
+        self.assertEqual(got["Build/MyGame_Data/Mono/etc/mono/2.0/DefaultWsdlHelpGenerator.aspx"], rule)
+        self.assertEqual(got["Finished Prototype/VRMap_Data/Mono/etc/mono/4.0/x.cs"], rule)
+        for path in ("Assets/Mono/Own.cs", "Assets/Data/Mono/Own.cs", "Build/MyGame_Data/Scripts/Own.cs",
+                     "Build/MyGame_Data/Monolith/Own.cs"):
+            self.assertEqual(got[path][0], gm.HANDWRITTEN, path)
+
     def test_procore_folder(self) -> None:
         self.unity()
         self.put("Assets/ProCore/QuickBrush/Editor/qb_Point.cs")

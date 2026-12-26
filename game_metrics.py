@@ -253,6 +253,8 @@ _PROVIDER_COPYRIGHT = re.compile(
 _STORE_LICENCE = re.compile(rb"^[ \t]*licenseType:[ \t]*Store[ \t]*\r?$", re.M)
 # Apple library bundles, Photon's products in its own folder, and where Unity's package manager unpacks a package's samples: Assets/Samples/<name>/<version>/.
 _BUNDLED = re.compile(r"\.(?:xc)?framework/|(?:^|/)assets/samples/[^/]+/\d+\.\d+[^/]*/|(?:^|/)photon/(?:fusion|quantum|photon)[^/]*/")
+# A built Unity game (<name>_Data next to <name>.exe) carries the Mono runtime's own files.
+_PLAYER_MONO = re.compile(r"(?:^|/)[^/]+_data/mono/")
 # "Copyright (C) 1994, 1995,\n# 1996  Free Software Foundation": the years push the name far away or onto the next line.
 _YEARS_WRAPPED = re.compile(r"((?:19|20)\d\d)[ \t]*,?[ \t]*\n[ \t*#;/]*(?:dnl[ \t]+)?(?=(?:19|20)\d\d\b|Free Software Foundation)")
 _YEAR_LIST = re.compile(r"(?:\b(?:19|20)\d\d\b[ \t,\-\u2013]*)+")
@@ -612,6 +614,8 @@ class Rules:
                     return "known package folder"
         if _BUNDLED.search(low):
             return "bundled library or package sample"
+        if _PLAYER_MONO.search(low):
+            return "Unity's Mono runtime in a built game"
         if _LIBRARY_FILE.search(low):
             return "general library file"
         if self._in_engine_source(dirs):
