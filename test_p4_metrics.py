@@ -1030,6 +1030,21 @@ class ServiceAccountTests(unittest.TestCase):
         self.assertIn("the login may not list the server's user accounts, so service and operator accounts are only "
                       "found by their names", source.warnings)
 
+    def test_slow_user_list_falls_back_to_the_names(self) -> None:
+        real = p4.iter_marshal
+
+        def slow_users(conn, *args, **kw):
+            if args[:1] == ("users",):
+                raise subprocess.TimeoutExpired(["p4", "users", "-a"], 120)
+            return real(conn, *args, **kw)
+
+        with mock.patch.object(p4, "iter_marshal", side_effect=slow_users):
+            source = self.read()
+        history = game_metrics.history_summary(source.commits, gp.bot_check(source))
+        self.assertEqual((history["contributor_count"], history["automated_accounts"]), (4, 0))
+        self.assertIn("listing the server's user accounts took too long, so service and operator accounts are only "
+                      "found by their names", source.warnings)
+
 
 @unittest.skipUnless(HAVE_P4 and HAVE_SCC, "p4, p4d or scc not installed")
 class CommitAfterPinTests(unittest.TestCase):

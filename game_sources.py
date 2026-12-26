@@ -401,10 +401,9 @@ def read_p4(
 
     log.info("p4 %s: reading the history of %s up to change %s", path, scope.label(), pin)
     changes = p4_metrics.history_changes(conn, scope, pin, timeout=timeout, log=log)
-    machines = p4_metrics.non_person_accounts(conn)
-    if machines is None:
-        warnings.append("the login may not list the server's user accounts, so service and operator accounts are only "
-                        "found by their names")
+    machines, why = p4_metrics.non_person_accounts(conn)
+    if why:
+        warnings.append(why)
     details = max_commits > 0
     steps.start(2, f"Reading the lines changed in the newest {max_commits:,} commits" if details
                 else "Saving commit messages and finding merges")
@@ -511,7 +510,7 @@ def read_p4(
         branch=scope.stream or scope.path, revision=pin, commits=commits, merges=len(merges), last_change=last_change,
         blame=lambda rel: p4_metrics.blame(conn, pinned_files[rel], in_history), to_tree_path=scope.history_to_tree,
         versioned=set(at_pin) if local else None, warnings=warnings, imports=scope.imports(),
-        automated_users=frozenset(machines or ()),
+        automated_users=frozenset(machines),
     )
 
 

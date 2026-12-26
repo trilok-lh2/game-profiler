@@ -1313,11 +1313,15 @@ def download(
             log.warning("p4: the temporary client %s could not be deleted; ask the Perforce admin to remove it", client)
 
 
-def non_person_accounts(conn: P4Conn, timeout: int = 120) -> set[str] | None:
-    """Accounts whose server type is service or operator (``p4 users -a``): not people, whatever their name. None
-    when the login may not list the users."""
+def non_person_accounts(conn: P4Conn, timeout: int = 120) -> tuple[set[str], str]:
+    """Accounts whose server type is service or operator (``p4 users -a``): not people, whatever their name. When
+    the list cannot be read (the login may not, or the server is too slow), no accounts and a warning: the name rules
+    still apply, and the project goes on."""
+    found = "service and operator accounts are only found by their names"
     try:
         return {r.get("User", "") for r in iter_marshal(conn, "users", "-a", timeout=timeout)
-                if (r.get("Type") or "").lower() in NON_PERSON_TYPES} - {""}
+                if (r.get("Type") or "").lower() in NON_PERSON_TYPES} - {""}, ""
     except P4Error:
-        return None
+        return set(), f"the login may not list the server's user accounts, so {found}"
+    except subprocess.TimeoutExpired:
+        return set(), f"listing the server's user accounts took too long, so {found}"

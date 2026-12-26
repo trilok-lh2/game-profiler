@@ -176,7 +176,7 @@ Known limits:
 - If listing the history's changelists (`p4 changes`) runs out of time, the project fails: there is no commit count
   without it.
 - Service and operator accounts are left out of the contributors by their account type (`p4 users -a`). When the
-  login may not list users, only the name rules apply, and a warning says so.
+  login may not list users, or the list takes longer than 2 minutes, only the name rules apply, and a warning says so.
 - Folder names that differ only in non-English letters (`É` / `é`) are not seen as one folder on a case-insensitive
   server; their files are reported in a warning.
 - A changelist with more than `P4_DESCRIBE_MAX_FILES` files is counted, but only that many of its files are listed.
