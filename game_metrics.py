@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-RULES_VERSION = "game-1.7"
+RULES_VERSION = "game-1.8"
 
 THIRD_PARTY = "third_party"
 GENERATED = "generated"
@@ -245,6 +245,8 @@ _PROVIDER_COPYRIGHT = re.compile(
     r"|Glenn Randers-Pehrson|Guy Eric Schalnat|Mozilla Foundation"
     r"|Stefan Gustavson|Stephan M\. Bernsee|Michael Kremmel|GameSpy Industries|Andrei Alexandrescu)\b"
     r"|copyright notice in lua\.h|by the Xiph\.Org Foundation", re.I)
+# How older Unity editors mark an asset bought in the Asset Store, in its .meta file ("Free" and "Pro" say nothing).
+_STORE_LICENCE = re.compile(rb"^[ \t]*licenseType:[ \t]*Store[ \t]*\r?$", re.M)
 # Apple library bundles, Photon's products in its own folder, and where Unity's package manager unpacks a package's samples: Assets/Samples/<name>/<version>/.
 _BUNDLED = re.compile(r"\.(?:xc)?framework/|(?:^|/)assets/samples/[^/]+/\d+\.\d+[^/]*/|(?:^|/)photon/(?:fusion|quantum|photon)[^/]*/")
 # "Copyright (C) 1994, 1995,\n# 1996  Free Software Foundation": the years push the name far away or onto the next line.
@@ -688,9 +690,9 @@ class Rules:
         return True
 
     def _asset_store(self, rel: str) -> bool:
-        """Newer Unity editors record the store product in the asset's .meta file."""
-        meta = self.tree / (rel + ".meta")
-        return b"AssetOrigin:" in _head(meta, 8192)
+        """Unity records a store asset in its .meta file: newer editors the product, older ones the licence type."""
+        head = _head(self.tree / (rel + ".meta"), 8192)
+        return b"AssetOrigin:" in head or bool(_STORE_LICENCE.search(head))
 
     def _plugin_manifest(self, rel: str) -> str:
         """The nearest package.json / .uplugin above the file, when it names an outside publisher."""

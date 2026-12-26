@@ -281,6 +281,19 @@ class TestBuckets(TreeCase):
         _, got = self.run_it()
         self.assertEqual(got["Assets/Pack/a.cs"], (gm.THIRD_PARTY, "Unity Asset Store origin"))
 
+    def test_asset_store_licence_type_in_meta(self) -> None:
+        """Older editors write the store licence type instead of AssetOrigin; Free and Pro say nothing."""
+        self.unity()
+        meta = "fileFormatVersion: 2\nguid: 1\nMonoImporter:\n  licenseType: {}\n  serializedVersion: 2\n"
+        for kind in ("Store", "Free", "Pro"):
+            self.put(f"Assets/{kind}/a.cs")
+            self.put(f"Assets/{kind}/a.cs.meta", meta.format(kind))
+        self.put("Assets/Note/a.cs", "// licenseType: Store\n" + CS)  # in the code, not the .meta
+        _, got = self.run_it()
+        self.assertEqual(got["Assets/Store/a.cs"], (gm.THIRD_PARTY, "Unity Asset Store origin"))
+        for path in ("Assets/Free/a.cs", "Assets/Pro/a.cs", "Assets/Note/a.cs"):
+            self.assertEqual(got[path][0], gm.HANDWRITTEN, path)
+
     def test_project_licence_does_not_make_the_project_third_party(self) -> None:
         self.unity()
         self.put("Assets/Scripts/a.cs")

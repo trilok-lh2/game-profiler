@@ -54,7 +54,7 @@ Each file is checked in this order, and the first match decides:
 2. Folders such as `ThirdParty`, `vendor`, `external`, `node_modules`
 3. Folders of a known game provider (`DOTween`, `Wwise`) or general library (`googletest`, `sqlite`), with or without a version, and libraries dropped in as single files (`stb_image.h`, `sqlite3.c`). A number stuck to the name (`libpng15`) needs the same proof as the names below
 4. An Unreal engine checked in next to the game
-5. Unity Asset Store origin in the `.meta` file, or a package / plugin manifest naming an outside publisher
+5. Unity Asset Store origin in the `.meta` file (`AssetOrigin`, or `licenseType: Store` from older editors; `Free` and `Pro` say nothing), or a package / plugin manifest naming an outside publisher
 6. Package-manager folders, and folders with an open-source licence file. (one that covers the project itself is ignored here)
 7. An asset provider's or well-known library author's copyright line, or a provider's own C# namespace (`DG.Tweening`, `Photon.Pun`), wherever the file is. File names that a game may use too (`png.h`, `md5.h`, `getopt.c`) count only when the comments at the top say it is that library
 8. An `SPDX` tag, or an MIT, BSD, ISC, zlib, libpng, SGI, Apache, Boost or MPL licence or a MAME header at the top of the file
