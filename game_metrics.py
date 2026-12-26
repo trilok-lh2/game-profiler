@@ -308,6 +308,16 @@ UNITY_PACKAGE_PREFIXES = ("com.unity.", "com.google.", "com.facebook.", "com.dem
 # Unreal's project settings: the company that makes the game.
 _COMPANY_NAME = re.compile(r"^[ \t]*CompanyName[ \t]*=[ \t]*\"?([^\"\r\n]*?)\"?[ \t]*\r?$", re.M)
 INSTALLED_PLUGIN_UNKNOWN = "installed plugin, maker or company unknown"
+LEGAL_ENDINGS = {"ltd", "pvt", "inc", "llc", "gmbh", "corp", "co", "limited"}
+
+
+def company_key(name: str) -> str:
+    """One spelling per company: capitals, punctuation and legal endings ("Pvt Ltd", "Inc.") do not matter."""
+    words = re.findall(r"[^\W_]+", name.casefold())
+    while len(words) > 1 and words[-1] in LEGAL_ENDINGS:
+        words.pop()
+    return " ".join(words)
+
 UPLUGIN_VENDORS = re.compile(r"epic games|audiokinetic|firelight|nvidia|valve|wwise|criware", re.I)
 # A licence file this high up describes the project itself, not one component inside it.
 _PROJECT_LEVEL_DIRS = {"", "assets/", "source/", "src/", "packages/", "scripts/", "plugins/", "game/", "client/", "server/"}
@@ -774,7 +784,7 @@ class Rules:
         if not created_by.strip() or not company:
             self._plugin_note[rel_folder] = INSTALLED_PLUGIN_UNKNOWN
             return ""
-        same = " ".join(created_by.split()).casefold() == " ".join(company.split()).casefold()
+        same = company_key(created_by) == company_key(company)
         return "" if same else "installed plugin by another maker"
 
     def _listed_in_uproject(self, rel_folder: str, plugin: str) -> bool:

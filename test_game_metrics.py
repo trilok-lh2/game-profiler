@@ -305,6 +305,20 @@ class TestBuckets(TreeCase):
         self.assertEqual(review["Game/Plugins/Ours/Source/x.cpp"], "plugins")  # as before
         self.assertEqual(gm.report(tree)["review_folders"]["installed plugin, maker or company unknown"], 2)
 
+    def test_installed_plugin_company_names_ignore_punctuation_and_legal_endings(self) -> None:
+        self.put("Game/Game.uproject", json.dumps({"EngineAssociation": "5.3"}))
+        self.put("Game/Config/DefaultGame.ini",
+                 "[/Script/EngineSettings.GeneralProjectSettings]\nCompanyName=Bhuvan Games Pvt Ltd\n")
+        makers = {"A": "Bhuvan Games", "B": "Bhuvan Games, Inc.", "C": "BHUVAN GAMES (Pvt.) Limited",
+                  "D": "Bhuvan-Games LLC", "E": "Bhuvan Games GmbH & Co", "F": "Bhuvan Studios Ltd", "G": "Games Ltd"}
+        for name, maker in makers.items():
+            self.put(f"Game/Plugins/{name}/{name}.uplugin", json.dumps({"Installed": True, "CreatedBy": maker}))
+            self.put(f"Game/Plugins/{name}/Source/x.cpp", "int a;\n")
+        _, got = self.run_it()
+        buckets = {name: got[f"Game/Plugins/{name}/Source/x.cpp"][0] for name in makers}
+        self.assertEqual(buckets, {"A": gm.HANDWRITTEN, "B": gm.HANDWRITTEN, "C": gm.HANDWRITTEN, "D": gm.HANDWRITTEN,
+                                   "E": gm.HANDWRITTEN, "F": gm.THIRD_PARTY, "G": gm.THIRD_PARTY})
+
     def test_unreal_marketplace_plugin_named_in_the_uproject(self) -> None:
         """The .uproject's plugin list can hold the MarketplaceURL that the plugin's own .uplugin lacks."""
         self.put("Game/Game.uproject", json.dumps({"EngineAssociation": "5.3", "Plugins": [
