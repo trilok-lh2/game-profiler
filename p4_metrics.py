@@ -80,6 +80,8 @@ CLIENT_STEM = "lh2-profiler-"
 INTEGRATION_ACTIONS = {"integrate", "branch"}
 # Actions that change no authored lines (a rename keeps its content).
 NO_LINE_ACTIONS = {"move/add", "move/delete", "purge", "archive", "import"}
+# Account types the server gives to replicas, scripts and operators: never people.
+NON_PERSON_TYPES = {"service", "operator"}
 REMOVED_ACTIONS = {"delete", "move/delete", "purge", "archive"}
 TEXT_TYPES = {"text", "unicode", "utf8", "utf16", "xtext", "ctext", "ktext", "kxtext", "xutf8", "xutf16", "xunicode"}
 
@@ -209,7 +211,7 @@ def canonical_case(paths: Iterable[str]) -> dict[str, str]:
 _OWN_CLIENTS: set[str] = set()
 _OWN_LOCK = threading.Lock()
 # Commands that only read. ``trust`` writes the local trust file, never the server.
-_READING = {"info", "depots", "dirs", "streams", "changes", "describe", "files", "sizes", "annotate", "print"}
+_READING = {"info", "depots", "dirs", "streams", "changes", "describe", "files", "sizes", "annotate", "print", "users"}
 _SPEC_NAME = re.compile(r"^Client:\s*(\S+)\s*$", re.M)
 
 
@@ -1309,3 +1311,13 @@ def download(
         stats["client_deleted"] = _delete_client(conn, client)
         if not stats["client_deleted"] and log is not None:
             log.warning("p4: the temporary client %s could not be deleted; ask the Perforce admin to remove it", client)
+
+
+def non_person_accounts(conn: P4Conn, timeout: int = 120) -> set[str] | None:
+    """Accounts whose server type is service or operator (``p4 users -a``): not people, whatever their name. None
+    when the login may not list the users."""
+    try:
+        return {r.get("User", "") for r in iter_marshal(conn, "users", "-a", timeout=timeout)
+                if (r.get("Type") or "").lower() in NON_PERSON_TYPES} - {""}
+    except P4Error:
+        return None

@@ -32,7 +32,7 @@ None of these systems calls anything a pull request. The closest numbers are:
 | `commit_count` | All commits of the project on every branch, merges included |
 | `merge_count (recorded merges)` | Merges recorded on any branch (a Perforce changelist that integrates from another branch, a Mercurial commit with two parents). Not the same as pull requests: bringing a branch up to date is a merge too, and work committed straight to trunk has none |
 | `review_count (Plastic code reviews)` | Code reviews of any status, Plastic's closest match to pull requests. Empty for Subversion, Perforce and Mercurial, or with a warning when the Plastic server could not list them |
-| `contributor_count` | Different account names, without build and bot accounts |
+| `contributor_count` | Different account names, without build and bot accounts, and without Perforce service and operator accounts |
 | `development_period` | First to last commit date |
 | `vibe_coded` | `Yes` or `No`: does some of the handwritten code look AI-written? |
 | `vibe_reason` | Why, and how many handwritten lines it covers |
@@ -175,6 +175,8 @@ Known limits:
   change does have one).
 - If listing the history's changelists (`p4 changes`) runs out of time, the project fails: there is no commit count
   without it.
+- Service and operator accounts are left out of the contributors by their account type (`p4 users -a`). When the
+  login may not list users, only the name rules apply, and a warning says so.
 - Folder names that differ only in non-English letters (`É` / `é`) are not seen as one folder on a case-insensitive
   server; their files are reported in a warning.
 - A changelist with more than `P4_DESCRIBE_MAX_FILES` files is counted, but only that many of its files are listed.

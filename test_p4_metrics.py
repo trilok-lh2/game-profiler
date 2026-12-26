@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import game_metrics
@@ -975,6 +976,62 @@ class ClassicDepotTests(unittest.TestCase):
 
 
 @unittest.skipUnless(HAVE_P4 and HAVE_SCC, "p4, p4d or scc not installed")
+@unittest.skipUnless(HAVE_P4, "p4/p4d not installed")
+class ServiceAccountTests(unittest.TestCase):
+    """Accounts the server marks as service or operator are not people, whatever their name."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.srv = P4Server(self.root / "p4")
+        self.addCleanup(self.srv.stop)
+        ws = self.srv.workspace("alice", view="//depot/Game/Main/... //ws_alice/...")
+        for i in range(1, 5):
+            self.srv.write(ws, f"Assets/F{i}.cs", "class A {}\n")
+            self.srv.p4("alice", "add", f"Assets/F{i}.cs", cwd=ws)
+            self.srv.submit("alice", ws, f"change {i}")
+        for user, kind in (("replica-sync", "service"), ("ops-admin", "operator"), ("bob", "standard")):
+            self.srv.p4("alice", "user", "-i", "-f", client="",
+                        stdin=f"User:\t{user}\nType:\t{kind}\nEmail:\t{user}@x\nFullName:\t{user}\n")
+        for change, user in ((2, "replica-sync"), (3, "ops-admin"), (4, "bob")):
+            spec = self.srv.p4("alice", "change", "-o", "-f", str(change))
+            spec = "\n".join(f"User:\t{user}" if ln.startswith("User:") else ln for ln in spec.splitlines())
+            self.srv.p4("alice", "change", "-i", "-f", stdin=spec + "\n")
+
+    def read(self) -> game_sources.GameSource:
+        out = self.root / f"run{len(list(self.root.glob('run*')))}"
+        out.mkdir()
+        log = gp.setup_logger(out / "log.txt")
+        return game_sources.read_p4(
+            self.srv.conn(), {"path": "//depot/Game/Main/..."}, out / "tree", out / "commits.jsonl",
+            is_bot=gp.is_bot_author, max_commits=0, steps=Steps(log, "test"), timeout=600, log=log,
+            write_json=gp.write_json)
+
+    def test_service_and_operator_accounts_are_not_contributors(self) -> None:
+        source = self.read()
+        history = game_metrics.history_summary(source.commits, gp.bot_check(source))
+        self.assertEqual((history["total_commits"], history["contributor_count"], history["automated_accounts"]),
+                         (4, 2, 2))
+        self.assertEqual(sorted(p["name"] for p in history["automated"]), ["ops-admin", "replica-sync"])
+        self.assertFalse([w for w in source.warnings if "user accounts" in w], source.warnings)
+
+    def test_login_that_may_not_list_users_falls_back_to_the_names(self) -> None:
+        real = p4.iter_marshal
+
+        def refuse_users(conn, *args, **kw):
+            if args[:1] == ("users",):
+                raise p4.P4Error("p4 users failed: You don't have permission for this operation.")
+            return real(conn, *args, **kw)
+
+        with mock.patch.object(p4, "iter_marshal", side_effect=refuse_users):
+            source = self.read()
+        history = game_metrics.history_summary(source.commits, gp.bot_check(source))
+        self.assertEqual((history["contributor_count"], history["automated_accounts"]), (4, 0))
+        self.assertIn("the login may not list the server's user accounts, so service and operator accounts are only "
+                      "found by their names", source.warnings)
+
+
 class CommitAfterPinTests(unittest.TestCase):
     def test_a_commit_made_during_the_run_is_not_counted(self) -> None:
         with tempfile.TemporaryDirectory() as d:

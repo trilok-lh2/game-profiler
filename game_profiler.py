@@ -32,7 +32,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import ai_evidence
 import game_metrics
@@ -152,7 +152,8 @@ FIELD_SOURCES = {
     REVIEW_COLUMN: "Code reviews in Plastic, whatever their status: its closest match to pull requests. Empty for "
     "Subversion and Mercurial, which have no reviews, for Perforce (its reviews are in Swarm, a separate server that is "
     "not read), and when the Plastic server could not list them (see warnings). 0 = the team made none.",
-    "contributor_count": "Different account names, ignoring case. Build and bot accounts are left out and listed in game_history.json.",
+    "contributor_count": "Different account names, ignoring case. Build and bot accounts, and Perforce service and "
+    "operator accounts, are left out and listed in game_history.json.",
     "development_period": "First to last commit date (UTC).",
     "vibe_coded": "Yes = one direct trace or a tool file (CLAUDE.md, .cursor) of an AI tool, or two "
     "signals of different kinds (setup, style, history), in some "
@@ -582,6 +583,12 @@ class JobCheckpoint:
 
 def is_bot_author(name: str, email: str = "") -> bool:
     return any(p.search(f"{name} {email}") for p in BOT_NAME_PATTERNS)
+
+
+def bot_check(source: game_sources.GameSource) -> Callable[[str, str], bool]:
+    """The bot test for one project: the name rules, plus the accounts its server marks as not people."""
+    machines = {game_metrics.person_key(u) for u in source.automated_users}
+    return lambda name, email="": is_bot_author(name, email) or game_metrics.person_key(name) in machines
 
 
 def _read_text_head(path: Path, limit: int = 12_000) -> str:
@@ -1112,7 +1119,7 @@ def process_repo(
         else:
             raise RuntimeError(f"unsupported version-control system: {target.vcs}")
 
-        history = game_metrics.history_summary(source.commits, is_bot_author)
+        history = game_metrics.history_summary(source.commits, bot_check(source))
         history.update(measured_branch=source.branch, measured_revision=source.revision,
                        tree_source=source.tree_source, merge_commits=source.merges, code_reviews=source.reviews)
         write_json(project_dir / "game_history.json", history)
