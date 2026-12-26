@@ -700,15 +700,17 @@ class ReaderTests(unittest.TestCase):
         hg(repo, "init")
         for i, user in enumerate(["Gavin Clayton <gav@studio.example>", "Interkarma <GAV@studio.example>", ALICE,
                                   "Ann <noreply@github.com>", "Ben <noreply@github.com>", "Cat <cat@cat-pc>",
-                                  "Dan <cat@cat-pc>"]):
+                                  "Dan <cat@cat-pc>", "Chris <29184+relinu@users.noreply.github.com>",
+                                  "relinu <29184+relinu@users.noreply.github.com>"]):
             write(repo, "f.cs", f"int f{i};\n")
             commit(repo, f"c{i}", user, f"2023-01-0{i + 1}")
         source = read(repo, self.d)
         try:
             summary = game_metrics.history_summary(source.commits, gp.bot_check(source))
-            self.assertEqual(summary["contributor_count"], 6)  # 7 names; only the Gavin Clayton address is a person's
+            # 9 names; the Gavin Clayton address and the GitHub address of relinu are each one person's
+            self.assertEqual(summary["contributor_count"], 7)
             self.assertEqual(sorted(p["name"] for p in summary["contributors"] if p.get("other_names")),
-                             ["Gavin Clayton"])
+                             ["Chris", "Gavin Clayton"])
         finally:
             source.cleanup()
 

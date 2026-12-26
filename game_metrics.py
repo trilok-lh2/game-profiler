@@ -1064,6 +1064,10 @@ SHARED_EMAIL = re.compile(
     r"|team|dev|devs|developer|developers|info|support|contact|office|hello|mail|you|me|name|email)@",
     re.I,
 )
+# GitHub gives every account its own noreply address, "login@" or "12345+login@users.noreply.github.com": unlike
+# other noreply addresses it belongs to one person. A login is letters, digits and single inner hyphens; apps
+# ("name[bot]") are not people.
+GITHUB_USER_NOREPLY = re.compile(r"^(?:\d+\+)?([a-z0-9](?:-?[a-z0-9])*)@users\.noreply\.github\.com$")
 MAX_NAMES_PER_EMAIL = 3  # an address used by more names than this is shared (a team or a placeholder), not one person
 EMAIL_IN_TEXT = re.compile(r"([^\s<>@\"'(),;:]+)@[^\s<>@\"'(),;:]+")
 
@@ -1076,8 +1080,11 @@ def hide_email(name: str) -> str:
 
 def joinable_email(email: str) -> str:
     """The address, in lower case, if names that share it can be taken for one person; else "". Empty, noreply,
-    localhost and machine names without a dot, placeholders, role addresses and build accounts are not."""
+    localhost and machine names without a dot, placeholders, role addresses and build accounts are not. GitHub's
+    per-account noreply address is the one noreply address that is a person's."""
     email = (email or "").strip().casefold()
+    if github := GITHUB_USER_NOREPLY.match(email):
+        return "" if BUILD_ACCOUNT.search(github.group(1)) else email
     local, at, domain = email.rpartition("@")
     if not at or not local or "." not in domain or SHARED_EMAIL.search(email) or BUILD_ACCOUNT.search(local):
         return ""

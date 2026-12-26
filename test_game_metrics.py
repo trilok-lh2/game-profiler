@@ -536,7 +536,11 @@ class TestPeopleByEmail(unittest.TestCase):
 
     def test_shared_and_made_up_addresses_join_nobody(self) -> None:
         for email in ("", "   ", "noreply@github.com", "no-reply@studio.example", "donotreply@studio.example",
-                      "123+bob@users.noreply.github.com", "bob@localhost", "root@build-pc.localdomain",
+                      "123-bob@users.noreply.gitlab.com", "bob@noreply.github.com", "bob@users.noreply.github.co",
+                      "123+bob@users.noreply.github.com.studio.example", "+bob@users.noreply.github.com",
+                      "123+@users.noreply.github.com", "bob_smith@users.noreply.github.com",
+                      "41898282+github-actions[bot]@users.noreply.github.com", "7+jenkins@users.noreply.github.com",
+                      "bob@localhost", "root@build-pc.localdomain",
                       "josh@strider", "you@example.com", "user@example.org", "build@studio.example",
                       "jenkins@studio.example", "ci@studio.example", "svc-import@studio.example", "team@studio.example",
                       "dev@studio.example", "unconfigured@null.spigotmc.org", "bob@pc.(none)", "nobody",
@@ -550,6 +554,22 @@ class TestPeopleByEmail(unittest.TestCase):
                       "avatar.heljara+bitbucket@gmail.com", "cisco@studio.example"):
             with self.subTest(email=email):
                 self.assertEqual(gm.joinable_email(email), email.casefold())
+
+    def test_github_per_user_addresses_join(self) -> None:
+        # GitHub gives each account its own noreply address, in an old and a new form: one address, one person.
+        for email in ("relinu@users.noreply.github.com", "29184+relinu@users.noreply.github.com",
+                      "60984430+DIY-Blub@users.noreply.github.com"):
+            with self.subTest(email=email):
+                self.assertEqual(gm.joinable_email(email), email.casefold())
+                self.assertEqual(self.summary(("Chris", email), ("relinu", email))["contributor_count"], 1)
+        # Only the identical address joins: the two forms of one login are not compared.
+        self.assertEqual(self.summary(("relinu", "relinu@users.noreply.github.com"),
+                                      ("Chris", "29184+relinu@users.noreply.github.com"))["contributor_count"], 2)
+        # More than 3 names on one GitHub address is still taken for a shared one.
+        names = ["a", "b", "c", "d"]
+        out = self.summary(*[(n, "5+team-account@users.noreply.github.com") for n in names])
+        self.assertEqual(out["contributor_count"], 4)
+        self.assertEqual(len(out["warnings"]), 1)
 
     def test_an_address_of_more_than_three_names_joins_nobody(self) -> None:
         names = ["Joshua (MordenTral) Statzer", "J", "mordentral", "morden"]
