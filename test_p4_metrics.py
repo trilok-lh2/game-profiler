@@ -975,7 +975,6 @@ class ClassicDepotTests(unittest.TestCase):
         self.assertIn("the local folder lacks 1 files of change 9 and 1 files differ in size", source.warnings)
 
 
-@unittest.skipUnless(HAVE_P4 and HAVE_SCC, "p4, p4d or scc not installed")
 @unittest.skipUnless(HAVE_P4, "p4/p4d not installed")
 class ServiceAccountTests(unittest.TestCase):
     """Accounts the server marks as service or operator are not people, whatever their name."""
@@ -1032,6 +1031,7 @@ class ServiceAccountTests(unittest.TestCase):
                       "found by their names", source.warnings)
 
 
+@unittest.skipUnless(HAVE_P4 and HAVE_SCC, "p4, p4d or scc not installed")
 class CommitAfterPinTests(unittest.TestCase):
     def test_a_commit_made_during_the_run_is_not_counted(self) -> None:
         with tempfile.TemporaryDirectory() as d:
