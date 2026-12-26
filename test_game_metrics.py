@@ -356,14 +356,15 @@ class TestBuckets(TreeCase):
             self.put(f"Assets/{folder}/b.cs")
         self.put("Assets/Asset_Store/Ours/Team.cs", own)  # the team's namespace
         self.put("LICENSE", "Copyright (c) 2024 Bhuvan Games\nAll rights reserved.\n")
-        self.put("Assets/Asset Store/Signed/s.cs", "// Copyright (c) 2024 Bhuvan Games\n" + CS)  # the team's line
+        # the team's line; another parent folder, because a Windows disk would merge "asset store" and "Asset Store"
+        self.put("Plugins/Asset Store/Signed/s.cs", "// Copyright (c) 2024 Bhuvan Games\n" + CS)
         _, got = self.run_it()
         for folder in ("Asset_Store", "AssetStore", "asset store", "ASSET-STORE"):
             self.assertEqual(got[f"Assets/{folder}/Pack/a.cs"], (gm.THIRD_PARTY, "Asset Store folder"), folder)
         for folder in ("MyAssetStore", "Asset_Store_Backup", "Asset_Stores"):
             self.assertEqual(got[f"Assets/{folder}/b.cs"][0], gm.HANDWRITTEN, folder)
         self.assertEqual(got["Assets/Asset_Store/Ours/Team.cs"], (gm.HANDWRITTEN, "own namespace in a library folder"))
-        self.assertEqual(got["Assets/Asset Store/Signed/s.cs"], (gm.HANDWRITTEN, "the team's copyright line"))
+        self.assertEqual(got["Plugins/Asset Store/Signed/s.cs"], (gm.HANDWRITTEN, "the team's copyright line"))
 
     def test_mono_runtime_in_a_built_unity_game(self) -> None:
         aspx = '<%@ Page Language="C#" %>\n<html>\n<body>\n<% int a = 1; %>\n</body>\n</html>\n'
