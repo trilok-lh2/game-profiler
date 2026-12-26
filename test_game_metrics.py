@@ -394,6 +394,17 @@ class TestBuckets(TreeCase):
         self.assertEqual((tree.data_loc, tree.utf16_files), (3, 1))
         self.assertEqual(before, sorted(p.name for p in self.tree.rglob("*")), "the measured folder was changed")
 
+    def test_t4_templates_always_count_as_csharp(self) -> None:
+        """scc gives .tt files to more than one language, and which one it picks changes between runs."""
+        tt = ('<#@ template language="C#" #>\n<#@ output extension=".cs" #>\n// a comment\n'
+              "<# for (int i = 0; i < 3; i++) { #>\nclass A<#= i #> {}\n<# } #>\n")
+        self.put("Tools/Gen.tt", tt)
+        self.put("Tools/Same.cs", tt)  # the same text, counted with C#'s rules
+        for _ in range(5):
+            tree, _ = self.run_it()
+            found = {f.path: (f.language, f.loc) for f in tree.files}
+            self.assertEqual(found["Tools/Gen.tt"], ("C#", found["Tools/Same.cs"][1]))
+
     def test_unversioned_files_and_externals(self) -> None:
         self.put("own.cs")
         self.put("build_output.cs")

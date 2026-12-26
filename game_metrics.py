@@ -10,6 +10,7 @@ paths, manifests and file headers; no LLM is involved, and the same files always
 
 What this module does that a plain scc run does not:
   * shaders (.shader .hlsl .usf .ush .cginc .compute ...) are counted, scc skips them by default;
+  * T4 templates (.tt) always count as C#: scc gives the extension to more than one language, picked per run;
   * committed files are counted even when a .gitignore / .ignore / .sccignore would hide them;
   * UTF-16 source (common in Unreal and Visual Studio projects) is converted to a scratch UTF-8 copy first,
     because scc treats it as binary;
@@ -43,7 +44,8 @@ VCS_DIRS = {".git", ".hg", ".svn", ".plastic", ".plastic4"}
 
 # Extensions scc does not know, counted with the rules of a language that shares their comment syntax.
 SHADER_EXTS = ("shader", "hlsl", "hlsli", "usf", "ush", "cginc", "compute", "fx", "fxh", "gdshader", "raytrace")
-COUNT_AS = ",".join(f"{ext}:C" for ext in SHADER_EXTS)
+# T4 templates (.tt), which write C#: scc gives the extension to more than one language and picks one per run.
+COUNT_AS = ",".join(f"{ext}:C" for ext in SHADER_EXTS) + ",tt:C#"
 SHADER_LANGUAGE = "Shader"
 
 # scc languages that are content, configuration or documentation rather than code.
