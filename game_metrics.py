@@ -1056,14 +1056,71 @@ def person_key(name: str) -> str:
     return name.strip().rsplit("\\", 1)[-1].casefold()
 
 
+# Addresses that many people share or that a machine made up: never a reason to take two names for one person.
+SHARED_EMAIL = re.compile(
+    r"no-?reply|do-?not-?reply|(?:^|[.@])(?:localhost|localdomain|local|lan|internal|invalid|test|\(none\))$"
+    r"|@(?:[^@]+\.)?example\.(?:com|org|net)$"
+    r"|^(?:root|admin|administrator|user|users|nobody|none|unknown|unconfigured|anonymous|test|git|hg|svn|p4|perforce"
+    r"|team|dev|devs|developer|developers|info|support|contact|office|hello|mail|you|me|name|email)@",
+    re.I,
+)
+MAX_NAMES_PER_EMAIL = 3  # an address used by more names than this is shared (a team or a placeholder), not one person
+
+
+def joinable_email(email: str) -> str:
+    """The address, in lower case, if names that share it can be taken for one person; else "". Empty, noreply,
+    localhost and machine names without a dot, placeholders, role addresses and build accounts are not."""
+    email = (email or "").strip().casefold()
+    local, at, domain = email.rpartition("@")
+    if not at or not local or "." not in domain or SHARED_EMAIL.search(email) or BUILD_ACCOUNT.search(local):
+        return ""
+    return email
+
+
+def _join_by_email(people: dict[str, dict[str, Any]], emails: dict[str, set[str]]) -> tuple[dict[str, str], list[str]]:
+    """For each person key, the key of the person it is joined to (names sharing a usable address), and warnings."""
+    names_of: dict[str, set[str]] = {}
+    for key, found in emails.items():
+        for email in found:
+            names_of.setdefault(email, set()).add(key)
+    parent = {key: key for key in people}
+
+    def root(key: str) -> str:
+        while parent[key] != key:
+            parent[key] = parent[parent[key]]
+            key = parent[key]
+        return key
+
+    warnings = []
+    for email, keys in sorted(names_of.items()):
+        if len(keys) < 2:
+            continue
+        if len(keys) > MAX_NAMES_PER_EMAIL:
+            shown = ", ".join(f'"{people[k]["name"]}"' for k in sorted(keys))
+            warnings.append(f"{len(keys)} names use the email address {email} ({shown}): more than "
+                            f"{MAX_NAMES_PER_EMAIL}, so it is taken for a shared address and they are counted as "
+                            "different people")
+            continue
+        first, *rest = sorted(keys)
+        for key in rest:
+            a, b = root(first), root(key)
+            if a != b:
+                parent[max(a, b)] = min(a, b)
+    return {key: root(key) for key in people}, warnings
+
+
 def history_summary(
     commits: Iterable[dict[str, Any]], is_bot: Callable[[str, str], bool]
 ) -> dict[str, Any]:
-    """Commit count, contributors and development period from ``{"user", "date"}`` rows (ISO dates)."""
+    """Commit count, contributors and development period from ``{"user", "date"}`` rows (ISO dates).
+
+    A row may have ``email``: names (ignoring case) that share a usable address are one person (see
+    ``joinable_email``; an address used by more than ``MAX_NAMES_PER_EMAIL`` names joins nobody)."""
     from datetime import datetime
 
     total = 0
     people: dict[str, dict[str, Any]] = {}
+    emails: dict[str, set[str]] = {}
     first = last = None
     unknown = 0
     for c in commits:
@@ -1076,12 +1133,26 @@ def history_summary(
             entry = people.setdefault(key, {"name": name, "commits": 0,
                                             "automated": bool(is_bot(name, "")) or bool(BUILD_ACCOUNT.search(name))})
             entry["commits"] += 1
+            email = joinable_email(c.get("email") or "")
+            if email and not entry["automated"]:
+                emails.setdefault(key, set()).add(email)
         ts = datetime.fromisoformat(c["date"]) if c.get("date") else None
         if ts is None:
             continue
         first = ts if first is None or ts < first else first
         last = ts if last is None or ts > last else last
-    humans = [p for p in people.values() if not p["automated"]]
+    joined_to, warnings = _join_by_email(people, emails)
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for key, p in people.items():
+        if not p["automated"]:
+            groups.setdefault(joined_to[key], []).append(p)
+    humans = []
+    for members in groups.values():
+        members.sort(key=lambda p: (-p["commits"], p["name"].casefold()))
+        person = {**members[0], "commits": sum(p["commits"] for p in members)}
+        if len(members) > 1:
+            person["other_names"] = [p["name"] for p in members[1:]]
+        humans.append(person)
     machines = [p for p in people.values() if p["automated"]]
     return {
         "total_commits": total,
@@ -1094,4 +1165,5 @@ def history_summary(
         "development_period": f"{first:%Y-%m-%d} to {last:%Y-%m-%d}" if first and last else "",
         "contributors": sorted(humans, key=lambda p: (-p["commits"], p["name"].casefold())),
         "automated": sorted(machines, key=lambda p: (-p["commits"], p["name"].casefold())),
+        "warnings": warnings,
     }

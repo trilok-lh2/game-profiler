@@ -32,7 +32,7 @@ None of these systems calls anything a pull request. The closest numbers are:
 | `commit_count` | All commits of the project on every branch, merges included |
 | `merge_count (recorded merges)` | Merges recorded on any branch (a Perforce changelist that integrates from another branch, a Mercurial commit with two parents). Not the same as pull requests: bringing a branch up to date is a merge too, and work committed straight to trunk has none |
 | `review_count (Plastic code reviews)` | Code reviews of any status, Plastic's closest match to pull requests. Empty for Subversion, Perforce and Mercurial, or with a warning when the Plastic server could not list them |
-| `contributor_count` | Different account names, without build and bot accounts, and without Perforce service and operator accounts |
+| `contributor_count` | Different account names, without build and bot accounts, and without Perforce service and operator accounts. Names that share an email address (ignoring capitals) count as one person: Mercurial's author address and Perforce's user Email; Subversion and Plastic are not joined. Empty, noreply, localhost, build and other shared addresses never join names, nor does an address used by more than 3 names (a warning names it) |
 | `development_period` | First to last commit date |
 | `vibe_coded` | `Yes` or `No`: does some of the handwritten code look AI-written? |
 | `vibe_reason` | Why, and how many handwritten lines it covers |
@@ -175,8 +175,9 @@ Known limits:
   change does have one).
 - If listing the history's changelists (`p4 changes`) runs out of time, the project fails: there is no commit count
   without it.
-- Service and operator accounts are left out of the contributors by their account type (`p4 users -a`). When the
-  login may not list users, or the list takes longer than 2 minutes, only the name rules apply, and a warning says so.
+- Service and operator accounts are left out of the contributors by their account type (`p4 users -a`), and user
+  names with the same Email in that list count as one person. When the login may not list users, or the list takes
+  longer than 2 minutes, only the name rules apply and no names are joined, and a warning says so.
 - Folder names that differ only in non-English letters (`É` / `é`) are not seen as one folder on a case-insensitive
   server; their files are reported in a warning.
 - A changelist with more than `P4_DESCRIBE_MAX_FILES` files is counted, but only that many of its files are listed.
@@ -217,8 +218,9 @@ With several repositories, give `--hg-branch`, `--hg-rev` and `--hg-heads` as `D
   clone that has them, whatever its local numbers. `--hg-rev` alone measures that commit: if it is a head, every
   commit up to the pin counts; if it is older, its ancestors count, plus commits on unmerged branches dated on or
   before it (approximate: a warning says so).
-- **Authors** are counted by name, without the email. An author with an email only gets the name used with that email
-  on other commits, else the part before the `@`; a warning lists different emails that became one name. A commit
+- **Authors** are counted by name, and names that share the email in the author string count as one person (see
+  `contributor_count`). An author with an email only gets the name used with that email on other commits, else the
+  part before the `@`; a warning lists different emails that became one name. A commit
   dated 0 (1970) is counted without a date, with a warning. All dates are converted to UTC.
 - **Read only.** The client's repository and working copy are never changed and the working copy is never read. The
   profiler makes a temporary view in its own work folder: a `.hg` folder with copies of `requires`, `bookmarks` and

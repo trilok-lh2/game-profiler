@@ -1313,15 +1313,24 @@ def download(
             log.warning("p4: the temporary client %s could not be deleted; ask the Perforce admin to remove it", client)
 
 
-def non_person_accounts(conn: P4Conn, timeout: int = 120) -> tuple[set[str], str]:
-    """Accounts whose server type is service or operator (``p4 users -a``): not people, whatever their name. When
-    the list cannot be read (the login may not, or the server is too slow), no accounts and a warning: the name rules
-    still apply, and the project goes on."""
-    found = "service and operator accounts are only found by their names"
+def user_accounts(conn: P4Conn, timeout: int = 120) -> tuple[set[str], dict[str, str], str]:
+    """From one ``p4 users -a``: the accounts whose server type is service or operator (not people, whatever their
+    name), and the Email of every account, keyed by the user name in lower case. When the list cannot be read (the
+    login may not, or the server is too slow), neither, and a warning: the name rules still apply, names are not
+    joined by email, and the project goes on."""
+    found = "service and operator accounts are only found by their names, and names are not joined by email"
     try:
-        return {r.get("User", "") for r in iter_marshal(conn, "users", "-a", timeout=timeout)
-                if (r.get("Type") or "").lower() in NON_PERSON_TYPES} - {""}, ""
+        machines, emails = set(), {}
+        for r in iter_marshal(conn, "users", "-a", timeout=timeout):
+            user = r.get("User", "")
+            if not user:
+                continue
+            if (r.get("Type") or "").lower() in NON_PERSON_TYPES:
+                machines.add(user)
+            if r.get("Email"):
+                emails[user.casefold()] = r["Email"]
+        return machines, emails, ""
     except P4Error:
-        return set(), f"the login may not list the server's user accounts, so {found}"
+        return set(), {}, f"the login may not list the server's user accounts, so {found}"
     except subprocess.TimeoutExpired:
-        return set(), f"listing the server's user accounts took too long, so {found}"
+        return set(), {}, f"listing the server's user accounts took too long, so {found}"

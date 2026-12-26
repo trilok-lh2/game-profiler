@@ -636,6 +636,24 @@ class ReaderTests(unittest.TestCase):
         finally:
             source.cleanup()
 
+    def test_names_with_one_email_are_one_person(self) -> None:
+        repo = self.d / "people"
+        repo.mkdir()
+        hg(repo, "init")
+        for i, user in enumerate(["Gavin Clayton <gav@studio.example>", "Interkarma <GAV@studio.example>", ALICE,
+                                  "Ann <noreply@github.com>", "Ben <noreply@github.com>", "Cat <cat@cat-pc>",
+                                  "Dan <cat@cat-pc>"]):
+            write(repo, "f.cs", f"int f{i};\n")
+            commit(repo, f"c{i}", user, f"2023-01-0{i + 1}")
+        source = read(repo, self.d)
+        try:
+            summary = game_metrics.history_summary(source.commits, gp.bot_check(source))
+            self.assertEqual(summary["contributor_count"], 6)  # 7 names; only the Gavin Clayton address is a person's
+            self.assertEqual(sorted(p["name"] for p in summary["contributors"] if p.get("other_names")),
+                             ["Gavin Clayton"])
+        finally:
+            source.cleanup()
+
     def test_dates_are_utc(self) -> None:
         repo = self.d / "zones"
         repo.mkdir()

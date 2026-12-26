@@ -401,7 +401,7 @@ def read_p4(
 
     log.info("p4 %s: reading the history of %s up to change %s", path, scope.label(), pin)
     changes = p4_metrics.history_changes(conn, scope, pin, timeout=timeout, log=log)
-    machines, why = p4_metrics.non_person_accounts(conn)
+    machines, emails, why = p4_metrics.user_accounts(conn)
     if why:
         warnings.append(why)
     details = max_commits > 0
@@ -452,8 +452,8 @@ def read_p4(
         warnings.append(f"the line counts of {gaps['timed_out'] + gaps['failed']:,} of {gaps['counted']:,} changelists "
                         f"are missing ({', '.join(parts)}; {limit}), so the AI evidence from commit sizes is "
                         f"incomplete; {complete}")
-    commits = [{**{k: c[k] for k in ("change", "user", "date", "desc")}, "files": rel_paths(c["change"], removed=False)}
-               for c in changes]
+    commits = [{**{k: c[k] for k in ("change", "user", "date", "desc")}, "email": emails.get(c["user"].casefold(), ""),
+                "files": rel_paths(c["change"], removed=False)} for c in changes]
 
     steps.start(3, "Listing the project's files")
     if at_pin is None:
@@ -567,8 +567,8 @@ def _read_hg(
     undated = sum(1 for c in kept.values() if c.when <= 0)
     if undated:
         warnings.append(f"{undated} commits have no real date (time 0, 1970): they are counted without a date")
-    commit_rows = [{"change": c.rev, "user": names.get(c.author, c.author), "date": c.date, "desc": c.desc,
-                    "files": [hg_metrics.tree_path(p) for p in c.files]} for c in sorted(kept.values(), key=lambda c: -c.rev)]
+    commit_rows = [{"change": c.rev, "user": names.get(c.author, c.author), "email": hg_metrics.split_author(c.author)[1],
+                    "date": c.date, "desc": c.desc, "files": [hg_metrics.tree_path(p) for p in c.files]} for c in sorted(kept.values(), key=lambda c: -c.rev)]
     merges = sum(1 for c in kept.values() if c.is_merge)
 
     details = max_commits > 0

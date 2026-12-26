@@ -152,8 +152,11 @@ FIELD_SOURCES = {
     REVIEW_COLUMN: "Code reviews in Plastic, whatever their status: its closest match to pull requests. Empty for "
     "Subversion and Mercurial, which have no reviews, for Perforce (its reviews are in Swarm, a separate server that is "
     "not read), and when the Plastic server could not list them (see warnings). 0 = the team made none.",
-    "contributor_count": "Different account names, ignoring case. Build and bot accounts, and Perforce service and "
-    "operator accounts, are left out and listed in game_history.json.",
+    "contributor_count": "Different account names, ignoring case. Names that share an email address count as one person "
+    "(Mercurial: the address in the author; Perforce: the Email of the user account; Subversion and Plastic: not joined), "
+    "but never on an empty, noreply, localhost, build or other shared address, nor on one used by more than 3 names "
+    "(a warning names it). Build and bot accounts, and Perforce service and operator accounts, are left out and listed "
+    "in game_history.json.",
     "development_period": "First to last commit date (UTC).",
     "vibe_coded": "Yes = one direct trace or a tool file (CLAUDE.md, .cursor) of an AI tool, or two "
     "signals of different kinds (setup, style, history), in some "
@@ -1137,6 +1140,7 @@ def process_repo(
             log=log,
         )
         tree.warnings.extend(source.warnings)
+        tree.warnings.extend(history["warnings"])
         for folder, depot in sorted(source.imports.items()):
             inside = [f for f in tree.files if f.path.startswith(folder)]
             tree.warnings.append(

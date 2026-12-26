@@ -506,5 +506,64 @@ class TestHistorySummary(unittest.TestCase):
         self.assertEqual(gm.history_summary([], lambda n, e: False)["development_period"], "")
 
 
+class TestPeopleByEmail(unittest.TestCase):
+    """Names that share an email address are one person; shared and made-up addresses join nobody."""
+
+    @staticmethod
+    def summary(*pairs: tuple[str, str]) -> dict:
+        return gm.history_summary([{"user": n, "email": e, "date": "2024-01-01T00:00:00+00:00"} for n, e in pairs],
+                                  lambda n, e: False)
+
+    def test_one_email_is_one_person_ignoring_capitals(self) -> None:
+        out = self.summary(("Gavin Clayton", "gav@studio.example"), ("Interkarma", "GAV@Studio.Example"),
+                           ("Interkarma", "gav@studio.example"), ("Andy", "andy@studio.example"))
+        self.assertEqual(out["contributor_count"], 2)
+        self.assertEqual(out["contributors"][0], {"name": "Interkarma", "commits": 3, "automated": False,
+                                                  "other_names": ["Gavin Clayton"]})
+        self.assertEqual(out["warnings"], [])
+
+    def test_joins_carry_over_through_a_second_address(self) -> None:
+        out = self.summary(("talljosh", "josh@bartletts.example"), ("Josh Bartlett", "josh@bartletts.example"),
+                           ("Josh Bartlett", "jb@work.example"), ("J. D. Bartlett", "jb@work.example"))
+        self.assertEqual(out["contributor_count"], 1)
+
+    def test_shared_and_made_up_addresses_join_nobody(self) -> None:
+        for email in ("", "   ", "noreply@github.com", "no-reply@studio.example", "donotreply@studio.example",
+                      "123+bob@users.noreply.github.com", "bob@localhost", "root@build-pc.localdomain",
+                      "josh@strider", "you@example.com", "user@example.org", "build@studio.example",
+                      "jenkins@studio.example", "ci@studio.example", "svc-import@studio.example", "team@studio.example",
+                      "dev@studio.example", "unconfigured@null.spigotmc.org", "bob@pc.(none)", "nobody",
+                      "info@studio.example"):
+            with self.subTest(email=email):
+                self.assertEqual(gm.joinable_email(email), "")
+                self.assertEqual(self.summary(("Ann", email), ("Ben", email))["contributor_count"], 2)
+
+    def test_real_addresses_can_join(self) -> None:
+        for email in ("rdaneel53@gmail.com", "Peter.Karlsson84@hotmail.example",
+                      "avatar.heljara+bitbucket@gmail.com", "cisco@studio.example"):
+            with self.subTest(email=email):
+                self.assertEqual(gm.joinable_email(email), email.casefold())
+
+    def test_an_address_of_more_than_three_names_joins_nobody(self) -> None:
+        names = ["Joshua (MordenTral) Statzer", "J", "mordentral", "morden"]
+        out = self.summary(*[(n, "morden@noxhub.example") for n in names])
+        self.assertEqual(out["contributor_count"], 4)
+        self.assertEqual(out["warnings"], [
+            '4 names use the email address morden@noxhub.example ("J", "Joshua (MordenTral) Statzer", "morden", '
+            '"mordentral"): more than 3, so it is taken for a shared address and they are counted as different people'])
+        self.assertEqual(self.summary(*[(n, "morden@noxhub.example") for n in names[:3]])["contributor_count"], 1)
+
+    def test_machines_are_not_joined_to_people(self) -> None:
+        out = gm.history_summary([{"user": "Ann", "email": "ann@studio.example", "date": ""},
+                                  {"user": "jenkins", "email": "ann@studio.example", "date": ""}], lambda n, e: False)
+        self.assertEqual((out["contributor_count"], out["automated_accounts"]), (1, 1))
+        self.assertNotIn("other_names", out["contributors"][0])
+
+    def test_rows_without_email_count_by_name(self) -> None:
+        out = gm.history_summary([{"user": "Ann", "date": ""}, {"user": "ann", "date": ""}, {"user": "Ben", "date": ""}],
+                                 lambda n, e: False)
+        self.assertEqual((out["contributor_count"], out["warnings"]), (2, []))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1015,6 +1015,19 @@ class ServiceAccountTests(unittest.TestCase):
         self.assertEqual(sorted(p["name"] for p in history["automated"]), ["ops-admin", "replica-sync"])
         self.assertFalse([w for w in source.warnings if "user accounts" in w], source.warnings)
 
+    def test_users_with_one_email_are_one_person(self) -> None:
+        for user in ("bob", "robert"):
+            self.srv.p4("alice", "user", "-i", "-f", client="",
+                        stdin=f"User:\t{user}\nType:\tstandard\nEmail:\tBob@Studio.example\nFullName:\tBob B\n")
+        spec = self.srv.p4("alice", "change", "-o", "-f", "1")
+        spec = "\n".join("User:\trobert" if ln.startswith("User:") else ln for ln in spec.splitlines())
+        self.srv.p4("alice", "change", "-i", "-f", stdin=spec + "\n")
+        source = self.read()
+        self.assertEqual({c["change"]: c["email"].casefold() for c in source.commits}[1], "bob@studio.example")
+        history = game_metrics.history_summary(source.commits, gp.bot_check(source))
+        self.assertEqual((history["total_commits"], history["contributor_count"]), (4, 1))  # robert and bob
+        self.assertEqual(history["contributors"][0]["other_names"], ["robert"])
+
     def test_login_that_may_not_list_users_falls_back_to_the_names(self) -> None:
         real = p4.iter_marshal
 
@@ -1028,7 +1041,7 @@ class ServiceAccountTests(unittest.TestCase):
         history = game_metrics.history_summary(source.commits, gp.bot_check(source))
         self.assertEqual((history["contributor_count"], history["automated_accounts"]), (4, 0))
         self.assertIn("the login may not list the server's user accounts, so service and operator accounts are only "
-                      "found by their names", source.warnings)
+                      "found by their names, and names are not joined by email", source.warnings)
 
     def test_slow_user_list_falls_back_to_the_names(self) -> None:
         real = p4.iter_marshal
@@ -1043,7 +1056,7 @@ class ServiceAccountTests(unittest.TestCase):
         history = game_metrics.history_summary(source.commits, gp.bot_check(source))
         self.assertEqual((history["contributor_count"], history["automated_accounts"]), (4, 0))
         self.assertIn("listing the server's user accounts took too long, so service and operator accounts are only "
-                      "found by their names", source.warnings)
+                      "found by their names, and names are not joined by email", source.warnings)
 
 
 @unittest.skipUnless(HAVE_P4 and HAVE_SCC, "p4, p4d or scc not installed")
