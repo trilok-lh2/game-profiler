@@ -220,7 +220,9 @@ With several repositories, give `--hg-branch`, `--hg-rev` and `--hg-heads` as `D
   before it (approximate: a warning says so).
 - **Authors** are counted by name, and names that share the email in the author string count as one person (see
   `contributor_count`). An author with an email only gets the name used with that email on other commits, else the
-  part before the `@`; a warning lists different emails that became one name. A commit
+  part before the `@`; a warning lists different emails that became one name. `convert-repo`, the account
+  `hg convert` commits as, is not a person, and its "update tags" commits (dated the day of the conversion) are left
+  out of the development period but still count as commits. A commit
   dated 0 (1970) is counted without a date, with a warning. All dates are converted to UTC.
 - **Read only.** The client's repository and working copy are never changed and the working copy is never read. The
   profiler makes a temporary view in its own work folder: a `.hg` folder with copies of `requires`, `bookmarks` and

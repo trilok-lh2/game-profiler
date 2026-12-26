@@ -568,7 +568,7 @@ def _read_hg(
     if undated:
         warnings.append(f"{undated} commits have no real date (time 0, 1970): they are counted without a date")
     commit_rows = [{"change": c.rev, "user": names.get(c.author, c.author), "email": hg_metrics.split_author(c.author)[1],
-                    "date": c.date, "desc": c.desc, "files": [hg_metrics.tree_path(p) for p in c.files]} for c in sorted(kept.values(), key=lambda c: -c.rev)]
+                    "date": c.date, "in_period": not hg_metrics.is_convert_tags_commit(c), "desc": c.desc, "files": [hg_metrics.tree_path(p) for p in c.files]} for c in sorted(kept.values(), key=lambda c: -c.rev)]
     merges = sum(1 for c in kept.values() if c.is_merge)
 
     details = max_commits > 0
@@ -647,4 +647,5 @@ def _read_hg(
         tree=scratch, scratch=True, tree_source="exported commit", branch=branch, revision=lines, commits=commit_rows,
         merges=merges, last_change=last_change, blame=lambda rel: hg_metrics.blame(h, lines, rel),
         to_tree_path=hg_metrics.tree_path, warnings=warnings, finish=finish, cleanup=lambda: hg_metrics.close_repo(h),
+        automated_users=frozenset({hg_metrics.CONVERT_ACCOUNT}),
     )

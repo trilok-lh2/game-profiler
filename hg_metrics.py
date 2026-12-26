@@ -596,6 +596,15 @@ def author_names(commits: Iterable[Commit]) -> tuple[dict[str, str], list[str]]:
     return names, warnings
 
 
+# ``hg convert`` commits as this account, for example the "update tags" commit it adds itself on the day of the conversion.
+CONVERT_ACCOUNT = "convert-repo"
+
+
+def is_convert_tags_commit(c: Commit) -> bool:
+    """The "update tags" commit ``hg convert`` makes: its date is the conversion's, not the project's."""
+    return c.author.strip().casefold() == CONVERT_ACCOUNT and c.desc.strip() == "update tags"
+
+
 def resolve_rev(h: HgRepo, spec: str) -> str:
     """The full hash of one commit given as a hash (or its start), a revision number, a tag, a bookmark or a branch."""
     spec = spec.strip()

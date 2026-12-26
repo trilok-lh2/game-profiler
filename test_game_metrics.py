@@ -498,6 +498,13 @@ class TestHistorySummary(unittest.TestCase):
         self.assertEqual(out["commits_without_author"], 1)
         self.assertEqual(out["development_period"], "2019-12-31 to 2022-02-02")
 
+    def test_rows_out_of_the_period_still_count_as_commits(self) -> None:
+        rows = [{"user": "Ann", "date": "2015-01-06T21:18:00+00:00"}, {"user": "Ann", "date": "2026-12-19T16:02:00+00:00"},
+                {"user": "convert-repo", "date": "2026-12-26T08:22:50+00:00", "in_period": False}]
+        out = gm.history_summary(rows, lambda n, e: n == "convert-repo")
+        self.assertEqual((out["total_commits"], out["contributor_count"]), (3, 1))
+        self.assertEqual((out["development_period"], out["span_days"]), ("2015-01-06 to 2026-12-19", 4364))
+
     def test_people_are_not_taken_for_machines(self) -> None:
         for name in ("lucia", "cisco", "marcin", "svcoboda", "buildsworth", "horden"):
             self.assertIsNone(gm.BUILD_ACCOUNT.search(name), name)

@@ -654,6 +654,30 @@ class ReaderTests(unittest.TestCase):
         finally:
             source.cleanup()
 
+    def test_convert_repo_tags_commit_is_left_out_of_the_period(self) -> None:
+        repo = self.d / "converted"
+        repo.mkdir()
+        hg(repo, "init")
+        write(repo, "f.cs", "int f;\n")
+        commit(repo, "first", ALICE, "2015-01-06")
+        write(repo, "f.cs", "int g;\n")
+        commit(repo, "last", BOB_WORK, "2026-12-19")
+        write(repo, ".hgtags", "0123456789abcdef0123456789abcdef01234567 v1.0\n")
+        commit(repo, "update tags", "convert-repo", "2026-12-26")
+        write(repo, "g.cs", "int h;\n")
+        commit(repo, "update tags", "Carol <carol@studio.example>", "2026-12-27")  # a person's commit counts
+        source = read(repo, self.d)
+        try:
+            summary = game_metrics.history_summary(source.commits, gp.bot_check(source))
+            self.assertEqual((summary["total_commits"], summary["contributor_count"], summary["automated_accounts"]),
+                             (4, 3, 1))
+            self.assertEqual(summary["development_period"], "2015-01-06 to 2026-12-27")
+            without_carol = [c for c in source.commits if c["user"] != "Carol"]
+            self.assertEqual(game_metrics.history_summary(without_carol, gp.bot_check(source))["development_period"],
+                             "2015-01-06 to 2026-12-19")
+        finally:
+            source.cleanup()
+
     def test_dates_are_utc(self) -> None:
         repo = self.d / "zones"
         repo.mkdir()

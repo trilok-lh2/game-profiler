@@ -1115,7 +1115,8 @@ def history_summary(
     """Commit count, contributors and development period from ``{"user", "date"}`` rows (ISO dates).
 
     A row may have ``email``: names (ignoring case) that share a usable address are one person (see
-    ``joinable_email``; an address used by more than ``MAX_NAMES_PER_EMAIL`` names joins nobody)."""
+    ``joinable_email``; an address used by more than ``MAX_NAMES_PER_EMAIL`` names joins nobody). A row with
+    ``in_period`` false counts as a commit, but its date is not part of the development period."""
     from datetime import datetime
 
     total = 0
@@ -1136,7 +1137,7 @@ def history_summary(
             email = joinable_email(c.get("email") or "")
             if email and not entry["automated"]:
                 emails.setdefault(key, set()).add(email)
-        ts = datetime.fromisoformat(c["date"]) if c.get("date") else None
+        ts = datetime.fromisoformat(c["date"]) if c.get("date") and c.get("in_period", True) else None
         if ts is None:
             continue
         first = ts if first is None or ts < first else first

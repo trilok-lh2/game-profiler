@@ -157,7 +157,8 @@ FIELD_SOURCES = {
     "but never on an empty, noreply, localhost, build or other shared address, nor on one used by more than 3 names "
     "(a warning names it). Build and bot accounts, and Perforce service and operator accounts, are left out and listed "
     "in game_history.json.",
-    "development_period": "First to last commit date (UTC).",
+    "development_period": "First to last commit date (UTC). Mercurial: the \"update tags\" commits that hg convert makes "
+    "(as convert-repo, on the day of the conversion) are left out; they still count as commits.",
     "vibe_coded": "Yes = one direct trace or a tool file (CLAUDE.md, .cursor) of an AI tool, or two "
     "signals of different kinds (setup, style, history), in some "
     "handwritten code. No = not found, which is not proof that people wrote it. Projects whose last commit is before "
