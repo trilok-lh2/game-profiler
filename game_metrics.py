@@ -303,6 +303,9 @@ LIBRARY_HOLDERS = {"lib", "libs", "library", "libraries", "plugins", "addons", "
 _LIBRARY_PAPERS = re.compile(r"^(?:licen[sc]e|copying|copyright|changelog|changes|authors|configure)(?:[-._].*)?$|^include$", re.I)
 UNITY_PACKAGE_PREFIXES = ("com.unity.", "com.google.", "com.facebook.", "com.demigiant.", "com.cysharp.",
                           "com.valvesoftware.", "com.epicgames.", "com.meta.", "com.oculus.")
+# Unreal's project settings: the company that makes the game.
+_COMPANY_NAME = re.compile(r"^[ \t]*CompanyName[ \t]*=[ \t]*\"?([^\"\r\n]*?)\"?[ \t]*\r?$", re.M)
+INSTALLED_PLUGIN_UNKNOWN = "installed plugin, maker or company unknown"
 UPLUGIN_VENDORS = re.compile(r"epic games|audiokinetic|firelight|nvidia|valve|wwise|criware", re.I)
 # A licence file this high up describes the project itself, not one component inside it.
 _PROJECT_LEVEL_DIRS = {"", "assets/", "source/", "src/", "packages/", "scripts/", "plugins/", "game/", "client/", "server/"}
@@ -562,6 +565,9 @@ class Rules:
         self._uproject_market = {
             (d.lower() + "/") if d else "": self._marketplace_in_uproject(tree / d) for e, d in projects if e == "Unreal"
         }
+        # {Unreal project folder + "/": its CompanyName from Config/DefaultGame.ini, "" when not set}
+        self._company = {(d.lower() + "/") if d else "": self._company_name(tree / d) for e, d in projects if e == "Unreal"}
+        self._plugin_note: dict[str, str] = {}  # folder -> review note of the manifest that decided it
 
     def _component_root(self, root: str) -> bool:
         low = root.lower()
@@ -702,19 +708,21 @@ class Rules:
         """The nearest package.json / .uplugin above the file, when it names an outside publisher."""
         parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
         chain = []
-        verdict = ""
+        verdict = note = ""
         while parent:
             if parent in self._plugin_cache:
-                verdict = self._plugin_cache[parent]
+                verdict, note = self._plugin_cache[parent], self._plugin_note.get(parent, "")
                 break
             chain.append(parent)
             found = self._manifest_verdict(self.tree / parent)
             if found is not None:
-                verdict = found
+                verdict, note = found, self._plugin_note.get(parent, "")
                 break
             parent = parent.rsplit("/", 1)[0] if "/" in parent else ""
         for folder in chain:
             self._plugin_cache[folder] = verdict
+            if note:
+                self._plugin_note[folder] = note
         return verdict
 
     @staticmethod
@@ -736,6 +744,34 @@ class Rules:
                     out.add(str(entry.get("Name") or "").strip().lower())
         out.discard("")
         return out
+
+    @staticmethod
+    def _company_name(folder: Path) -> str:
+        """CompanyName in the project's Config/DefaultGame.ini, "" when the file or the name is missing."""
+        config = folder / "Config"
+        try:
+            ini = next((p for p in config.iterdir() if p.name.lower() == "defaultgame.ini"), None)
+        except OSError:
+            return ""
+        found = _COMPANY_NAME.search(read_text(ini, limit=1_000_000)) if ini else None
+        return found.group(1).strip() if found else ""
+
+    def _project_of(self, rel_folder: str, table: dict[str, Any]) -> str | None:
+        """The key of ``table`` for the deepest Unreal project folder holding ``rel_folder``, None outside them."""
+        low = rel_folder.lower() + "/"
+        inside = [p for p in table if low.startswith(p)]
+        return max(inside, key=len) if inside else None
+
+    def _installed_by_other(self, rel_folder: str, created_by: str) -> str:
+        """An installed plugin: third party when its maker is not the project's company. Without either name it stays
+        with the team, and its folder is listed for review."""
+        project = self._project_of(rel_folder, self._company)
+        company = self._company.get(project, "") if project is not None else ""
+        if not created_by.strip() or not company:
+            self._plugin_note[rel_folder] = INSTALLED_PLUGIN_UNKNOWN
+            return ""
+        same = " ".join(created_by.split()).casefold() == " ".join(company.split()).casefold()
+        return "" if same else "installed plugin by another maker"
 
     def _listed_in_uproject(self, rel_folder: str, plugin: str) -> bool:
         """Is the plugin in ``rel_folder`` inside an Unreal project whose .uproject lists it with a MarketplaceURL?"""
@@ -764,7 +800,11 @@ class Rules:
                 return "marketplace plugin"
             if self._listed_in_uproject(folder.relative_to(self.tree).as_posix(), name[: -len(".uplugin")]):
                 return "marketplace plugin in the .uproject"
-            return "vendor plugin" if UPLUGIN_VENDORS.search(str(data.get("CreatedBy") or "")) else ""
+            if UPLUGIN_VENDORS.search(str(data.get("CreatedBy") or "")):
+                return "vendor plugin"
+            if data.get("Installed") is True:
+                return self._installed_by_other(folder.relative_to(self.tree).as_posix(), str(data.get("CreatedBy") or ""))
+            return ""
         return None
 
     def generated(self, rel: str) -> str:
@@ -808,6 +848,10 @@ class Rules:
         low = rel.lower()
         if _OFTEN_COPIED.search(low):
             return "often copied scaling filter"
+        self._plugin_manifest(rel)
+        parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
+        if note := self._plugin_note.get(parent, ""):
+            return note
         names = AMBIGUOUS_DIRS | KNOWN_PACKAGE_DIRS | GENERAL_LIBRARY_DIRS
         return next((d for d in low.split("/")[:-1] if d in names), "")
 

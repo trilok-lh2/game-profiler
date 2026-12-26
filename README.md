@@ -54,7 +54,7 @@ Each file is checked in this order, and the first match decides:
 2. Folders such as `ThirdParty`, `vendor`, `external`, `node_modules`
 3. Folders of a known game provider (`DOTween`, `Wwise`) or general library (`googletest`, `sqlite`), with or without a version, and libraries dropped in as single files (`stb_image.h`, `sqlite3.c`). A number stuck to the name (`libpng15`) needs the same proof as the names below
 4. An Unreal engine checked in next to the game
-5. Unity Asset Store origin in the `.meta` file (`AssetOrigin`, or `licenseType: Store` from older editors; `Free` and `Pro` say nothing), or a package / plugin manifest naming an outside publisher. An Unreal plugin inside the project is also third-party when the `.uproject` lists it with a `MarketplaceURL`
+5. Unity Asset Store origin in the `.meta` file (`AssetOrigin`, or `licenseType: Store` from older editors; `Free` and `Pro` say nothing), or a package / plugin manifest naming an outside publisher. An Unreal plugin inside the project is also third-party when the `.uproject` lists it with a `MarketplaceURL`, or when its `.uplugin` says `"Installed": true` and its `CreatedBy` is not the `CompanyName` in the project's `Config/DefaultGame.ini` (case and spaces ignored)
 6. Package-manager folders, and folders with an open-source licence file. (one that covers the project itself is ignored here)
 7. An asset provider's or well-known library author's copyright line, or a provider's own C# namespace (`DG.Tweening`, `Photon.Pun`), wherever the file is. File names that a game may use too (`png.h`, `md5.h`, `getopt.c`) count only when the comments at the top say it is that library
 8. An `SPDX` tag, or an MIT, BSD, ISC, zlib, libpng, SGI, Apache, Boost or MPL licence or a MAME header at the top of the file
@@ -71,7 +71,7 @@ The team's own code is protected by these rules:
 - Scaling filters that games often copy from each other (`hq2x`, `2xSaI`) stay handwritten without proof, and are listed for review.
 - Names a team may use for anything (`Plugins`, `SDK`, `Firebase`) never count.
 
-Folders that were left with the team for these reasons are listed under `review_folders` in `game_loc.json`. To add a library, edit `KNOWN_PACKAGE_DIRS` (game) or `GENERAL_LIBRARY_DIRS` in `game_metrics.py`, in lower case.
+Folders that were left with the team for these reasons are listed under `review_folders` in `game_loc.json`, and so are installed Unreal plugins without a `CreatedBy` or a project `CompanyName` to compare it with (`installed plugin, maker or company unknown`). To add a library, edit `KNOWN_PACKAGE_DIRS` (game) or `GENERAL_LIBRARY_DIRS` in `game_metrics.py`, in lower case.
 
 The evidence behind each number is in `projects/<name>/`: `game_loc.json` (which rule matched how many lines), `game_history.json` (people and dates), `ai_evidence.json` (rules, paths and commit ids) and `commits.jsonl` (one JSON object per commit: number, author, date, full message and the files it changed).
 

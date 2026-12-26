@@ -274,6 +274,37 @@ class TestBuckets(TreeCase):
         self.assertEqual(made, {"Game/Intermediate/Build/x.cpp", "Game/Source/Game/Hero.generated.h"})
         self.assertEqual(got["Game/Plugins/Own/Source/o.cpp"][0], gm.HANDWRITTEN)
 
+    def test_unreal_installed_plugin_by_another_maker(self) -> None:
+        """An installed plugin is another maker's when its CreatedBy is not the project's CompanyName; without either
+        name it stays handwritten and is listed for review."""
+        self.put("Game/Game.uproject", json.dumps({"EngineAssociation": "5.3"}))
+        self.put("Game/Config/DefaultGame.ini",
+                 "[/Script/EngineSettings.GeneralProjectSettings]\nProjectID=1\nCompanyName=Our Studio\n")
+        plugins = {
+            "Bought": {"Installed": True, "CreatedBy": "Other Company"},
+            "Ours": {"Installed": True, "CreatedBy": "our  studio"},
+            "NoMaker": {"Installed": True},
+            "NotInstalled": {"CreatedBy": "Other Company"},
+            "Unset": {"Installed": False, "CreatedBy": "Other Company"},
+        }
+        for name, spec in plugins.items():
+            self.put(f"Game/Plugins/{name}/{name}.uplugin", json.dumps(spec))
+            self.put(f"Game/Plugins/{name}/Source/x.cpp", "int a;\n")
+        self.put("Two/Two.uproject", json.dumps({"EngineAssociation": "5.3"}))  # no DefaultGame.ini
+        self.put("Two/Plugins/Tool/Tool.uplugin", json.dumps({"Installed": True, "CreatedBy": "Other Company"}))
+        self.put("Two/Plugins/Tool/Source/x.cpp", "int a;\n")
+        tree, got = self.run_it()
+        self.assertEqual(got["Game/Plugins/Bought/Source/x.cpp"],
+                         (gm.THIRD_PARTY, "installed plugin by another maker"))
+        review = {f.path: f.review for f in tree.files}
+        for name in ("Ours", "NoMaker", "NotInstalled", "Unset"):
+            self.assertEqual(got[f"Game/Plugins/{name}/Source/x.cpp"][0], gm.HANDWRITTEN, name)
+        self.assertEqual(review["Game/Plugins/NoMaker/Source/x.cpp"], "installed plugin, maker or company unknown")
+        self.assertEqual(got["Two/Plugins/Tool/Source/x.cpp"][0], gm.HANDWRITTEN)
+        self.assertEqual(review["Two/Plugins/Tool/Source/x.cpp"], "installed plugin, maker or company unknown")
+        self.assertEqual(review["Game/Plugins/Ours/Source/x.cpp"], "plugins")  # as before
+        self.assertEqual(gm.report(tree)["review_folders"]["installed plugin, maker or company unknown"], 2)
+
     def test_unreal_marketplace_plugin_named_in_the_uproject(self) -> None:
         """The .uproject's plugin list can hold the MarketplaceURL that the plugin's own .uplugin lacks."""
         self.put("Game/Game.uproject", json.dumps({"EngineAssociation": "5.3", "Plugins": [
