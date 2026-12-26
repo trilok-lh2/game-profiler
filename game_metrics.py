@@ -72,6 +72,8 @@ THIRD_PARTY_DIRS = {
     "vendor", "vendors", "extern", "external", "externals", "node_modules", "packagecache", "site-packages",
     ".venv", "venv",
 }
+# Where teams keep what they bought in the Unity Asset Store; the whole folder name, any capitals.
+ASSET_STORE_DIRS = {"asset_store", "assetstore", "asset store", "asset-store"}
 # General libraries any project can contain. Left out because games use the words themselves: boost, bootstrap, harmony.
 GENERAL_LIBRARY_DIRS = {
     # C and C++
@@ -256,7 +258,7 @@ _YEARS_WRAPPED = re.compile(r"((?:19|20)\d\d)[ \t]*,?[ \t]*\n[ \t*#;/]*(?:dnl[ \
 _YEAR_LIST = re.compile(r"(?:\b(?:19|20)\d\d\b[ \t,\-\u2013]*)+")
 _NAMESPACE = re.compile(r"^[ \t]*namespace[ \t]+([A-Za-z_]\w*)", re.M)
 OWN_NAMESPACE_SHARE = 0.30  # a namespace on this share of the team's C# lines is the team's
-NAME_RULES = {"known package folder", "general library folder", "general library file"}
+NAME_RULES = {"known package folder", "general library folder", "general library file", "Asset Store folder"}
 HEADER_LINES = 40
 MAIN_FOLDER_SHARE = 0.50  # a licensed folder with this much of the project's code is the game, not a library
 _HOLDER = re.compile(r"copyright(?:text)?[ \t:]*(?:(?:\(c\)|\u00a9)[ \t]*)?((?:[\d,\-\u2013 \t]|present|by\b)*[^\W\d_][^\n]*)", re.I)
@@ -596,6 +598,8 @@ class Rules:
         for i, d in enumerate(dirs):
             if d in THIRD_PARTY_DIRS:
                 return "third-party folder"
+            if d in ASSET_STORE_DIRS:
+                return "Asset Store folder"  # only a name: the team's namespace or copyright line gives it back
             name = _FOLDER_VERSION.sub("", d)
             if name in KNOWN_PACKAGE_DIRS or d in KNOWN_PACKAGE_DIRS:
                 doubtful = name in OFTEN_WRAPPED or OWN_FOLDERS & set(dirs[:i])

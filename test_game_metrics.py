@@ -345,6 +345,26 @@ class TestBuckets(TreeCase):
         _, got = self.run_it()
         self.assertEqual(got["Assets/Pack/a.cs"], (gm.THIRD_PARTY, "Unity Asset Store origin"))
 
+    def test_asset_store_folders(self) -> None:
+        """A folder named for the Asset Store holds bought assets; the team's own code in it is still given back."""
+        self.unity()
+        own = "namespace Studio.Game {\n  class P {\n    int x;\n    int y;\n  }\n}\n"
+        self.put("Assets/Scripts/Player.cs", own * 3)
+        for folder in ("Asset_Store", "AssetStore", "asset store", "ASSET-STORE"):
+            self.put(f"Assets/{folder}/Pack/a.cs")
+        for folder in ("MyAssetStore", "Asset_Store_Backup", "Asset_Stores"):  # not the whole folder name
+            self.put(f"Assets/{folder}/b.cs")
+        self.put("Assets/Asset_Store/Ours/Team.cs", own)  # the team's namespace
+        self.put("LICENSE", "Copyright (c) 2024 Bhuvan Games\nAll rights reserved.\n")
+        self.put("Assets/Asset Store/Signed/s.cs", "// Copyright (c) 2024 Bhuvan Games\n" + CS)  # the team's line
+        _, got = self.run_it()
+        for folder in ("Asset_Store", "AssetStore", "asset store", "ASSET-STORE"):
+            self.assertEqual(got[f"Assets/{folder}/Pack/a.cs"], (gm.THIRD_PARTY, "Asset Store folder"), folder)
+        for folder in ("MyAssetStore", "Asset_Store_Backup", "Asset_Stores"):
+            self.assertEqual(got[f"Assets/{folder}/b.cs"][0], gm.HANDWRITTEN, folder)
+        self.assertEqual(got["Assets/Asset_Store/Ours/Team.cs"], (gm.HANDWRITTEN, "own namespace in a library folder"))
+        self.assertEqual(got["Assets/Asset Store/Signed/s.cs"], (gm.HANDWRITTEN, "the team's copyright line"))
+
     def test_asset_store_licence_type_in_meta(self) -> None:
         """Older editors write the store licence type instead of AssetOrigin; Free and Pro say nothing."""
         self.unity()
