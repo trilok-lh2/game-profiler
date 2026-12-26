@@ -1069,12 +1069,14 @@ SHARED_EMAIL = re.compile(
 # ("name[bot]") are not people.
 GITHUB_USER_NOREPLY = re.compile(r"^(?:\d+\+)?([a-z0-9](?:-?[a-z0-9])*)@users\.noreply\.github\.com$")
 MAX_NAMES_PER_EMAIL = 3  # an address used by more names than this is shared (a team or a placeholder), not one person
-EMAIL_IN_TEXT = re.compile(r"([^\s<>@\"'(),;:]+)@[^\s<>@\"'(),;:]+")
+# A real address: the part after the @ holds a dot between other characters ("bob@studio.example", not "bob@work").
+EMAIL_IN_TEXT = re.compile(r"([^\s<>@\"'(),;:]+)@(?:[^\s<>@\"'(),;:.]+\.)+[^\s<>@\"'(),;:.]+")
 
 
 def hide_email(name: str) -> str:
     """An account or author name as it may be written out: any email address in it becomes the part before the @.
-    Addresses are only read to tell people apart; no output file, log or warning holds one."""
+    Addresses are only read to tell people apart; no output file, log or warning holds one. A name that only looks
+    like one, with no dot after the @ ("chatouille@work"), is shown unchanged."""
     return EMAIL_IN_TEXT.sub(r"\1", name)
 
 

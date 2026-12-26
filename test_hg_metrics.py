@@ -441,7 +441,8 @@ class NoAddressInOutputTests(unittest.TestCase):
     AUTHORS = ["Joshua (MordenTral) Statzer <morden@noxhub.example>", "J <morden@noxhub.example>",
                "mordentral <morden@noxhub.example>", "morden <morden@noxhub.example>",  # 4 names: a shared address
                "Gavin Clayton <gav@studio.example>", "Interkarma <gav@studio.example>",  # one person
-               "solo@lone.example", "Smashery@smashery-pc", "Broken <half@open.example", ALICE]
+               "solo@lone.example", "Smashery@smashery-pc", "Broken <half@open.example", ALICE,
+               "chatouille@work <chat@home.example>"]  # a name that only looks like an address is shown as it is
     TYPED = "typed.by.hand@message.example"  # an address a person wrote in a commit message: not an author field
 
     def test_no_author_address_anywhere(self) -> None:
@@ -457,7 +458,9 @@ class NoAddressInOutputTests(unittest.TestCase):
             proc = run_cli(out, "--hg-repo", str(repo))
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             run, rows = result(out)
-            self.assertEqual(rows[0]["contributor_count"], "9")  # 10 names, Gavin Clayton = Interkarma
+            self.assertEqual(rows[0]["contributor_count"], "10")  # 11 names, Gavin Clayton = Interkarma
+            history = json.loads(next(out.rglob("game_history.json")).read_text(encoding="utf-8"))
+            self.assertIn("chatouille@work", [p["name"] for p in history["contributors"]])
             self.assertIn('4 names use one email address ("J", "Joshua (MordenTral) Statzer", "morden", "mordentral")',
                           rows[0]["warnings"])
             addresses = {hgm.split_author(a)[1] or a for a in self.AUTHORS} | {"half@open.example"}

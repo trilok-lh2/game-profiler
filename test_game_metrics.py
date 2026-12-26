@@ -595,9 +595,24 @@ class TestPeopleByEmail(unittest.TestCase):
 
     def test_hide_email(self) -> None:
         self.assertEqual(gm.hide_email("alice@x.io"), "alice")
-        self.assertEqual(gm.hide_email("Smashery@smashery-pc"), "Smashery")
+        self.assertEqual(gm.hide_email("Bob <bob@studio.example>"), "Bob <bob>")
+        self.assertEqual(gm.hide_email("thanks bob@studio.example."), "thanks bob.")
+        self.assertEqual(gm.hide_email("29184+relinu@users.noreply.github.com"), "29184+relinu")
         self.assertEqual(gm.hide_email("STUDIO\\bob"), "STUDIO\\bob")
         self.assertEqual(gm.hide_email("J. D. Bartlett"), "J. D. Bartlett")
+        # Only a real address is hidden: the part after the @ must hold a dot.
+        for name in ("chatouille@work", "Chatouille@home", "Smashery@smashery-pc", "bob@x.", "me@ home.example"):
+            with self.subTest(name=name):
+                self.assertEqual(gm.hide_email(name), name)
+
+    def test_names_that_only_look_like_addresses_are_kept(self) -> None:
+        out = gm.history_summary([{"user": "chatouille@work", "email": "chat@home.example", "date": ""},
+                                  {"user": "Chatouille@home", "email": "chat@home.example", "date": ""}],
+                                 lambda n, e: False)
+        self.assertEqual(out["contributor_count"], 1)
+        person = out["contributors"][0]
+        self.assertEqual(sorted([person["name"], *person["other_names"]]), ["Chatouille@home", "chatouille@work"])
+        self.assertNotIn("chat@home.example", json.dumps(out))
 
     def test_machines_are_not_joined_to_people(self) -> None:
         out = gm.history_summary([{"user": "Ann", "email": "ann@studio.example", "date": ""},
