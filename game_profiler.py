@@ -77,7 +77,7 @@ BOT_NAME_PATTERNS = [
         r"\bwhitesource\b",
         r"\bgreenkeeper\b",
         r"\bimgbot\b",
-        r"\b\[bot\]\b",
+        r"\[bot\](?!\w)",  # acme[bot]: "\b" after "]" needed a letter next, so the old pattern never matched
     ]
 ]
 
