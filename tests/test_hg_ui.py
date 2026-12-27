@@ -18,7 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 import game_ui as ui
-import test_hg_metrics as t
+from tests import test_hg_metrics as t
 
 NODE_A, NODE_B = "a" * 40, "b" * 40
 
@@ -141,7 +141,8 @@ class UiWithRepositoriesTests(unittest.TestCase):
             p.start()
         ui._HG_PREVIEWED.clear()
         cls.port = _free_port()
-        cls.http = ui.LocalHTTPServer(("127.0.0.1", cls.port), ui.Handler)
+        cls.http = ui.LocalHTTPServer(("127.0.0.1", cls.port), ui.Handler,
+                                      settings=ui.openai_loc.Settings(mode="disabled"))
         threading.Thread(target=cls.http.serve_forever, daemon=True).start()
 
     @classmethod

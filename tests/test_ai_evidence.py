@@ -55,7 +55,9 @@ class TestDirectTraces(unittest.TestCase):
     def test_ordinary_comments_are_not_leftovers(self) -> None:
         for line in ("// the rest of the enemies wait here", "// existing code path for old saves",
                      "// ... and then the boss spawns", "// here is the script that loads levels",
-                     'Log("here is your updated score");', "// skip the remaining frames"):
+                     'Log("here is your updated score");', "// skip the remaining frames",
+                     'Log("As an AI language model, I am a character in this game.");',
+                     'Log("// ... existing code ...");'):
             self.assertEqual(self.leftovers("int a;\n" + line), [], line)
 
 
@@ -250,6 +252,20 @@ class TestAnalyse(unittest.TestCase):
             self.assertTrue(ai.own_tool_file(path, tree), path)
         for path in ("docs/agents.md", "node_modules/x/CLAUDE.md", "lib/zlib-1.3.1/AGENTS.md", "Assets/Kit/CLAUDE.md", "README.md"):
             self.assertFalse(ai.own_tool_file(path, tree), path)
+
+    def test_vendor_tool_file_cannot_corroborate_first_party_style(self) -> None:
+        folder = self.root / "vendor" / "tool"
+        folder.mkdir(parents=True)
+        (folder / "CLAUDE.md").write_text("Run tests before editing.")
+        commits = [dict(c) for c in self.COMMITS[:2]]
+        commits[1]["files"] = ["vendor/tool/CLAUDE.md"]
+        out = self.analyse({"a.cs": chatty()}, commits, {"a.cs": [2] * 36})
+        self.assertEqual((out["vibe_coded"], out["flagged_loc"], out["ai_tool_files"]), ("No", 0, []))
+        self.assertNotIn("tool_files", out["signals"])
+
+    def test_short_blame_cannot_attribute_uncertain_lines(self) -> None:
+        out = self.analyse({"a.cs": "int a;\nint b;\n"}, self.COMMITS, {"a.cs": [3]})
+        self.assertEqual((out["blame_failed"], out["flagged_loc"], out["ai_signed_commits"]), (1, 0, 1))
 
     def test_leftover_only_flags_the_commit_that_added_it(self) -> None:
         out = self.analyse({"a.cs": "int a;\nint b;\n// ... existing code ...\nint c;\n"}, self.COMMITS[:2] + [

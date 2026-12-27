@@ -36,6 +36,37 @@ class TreeCase(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_SCC, "scc not installed")
 class TestBuckets(TreeCase):
+    def test_squirrel_scripts_and_coverage(self) -> None:
+        self.put("scripts/game.nut", '// header\n# note\nlocal s = @"// text";\n/* a\nb */\nreturn s;\n')
+        self.put("tests/rules.nut", "return true; // test\n")
+        self.put("levels/level.tab", b"width=20\n")
+        self.put("blob.unknown", b"\x00\x01\x02")
+        self.put("local/private.tab", "height=30\n")
+        tree, got = self.run_it(versioned={"scripts/game.nut", "tests/rules.nut", "levels/level.tab", "blob.unknown"})
+        self.assertEqual(got["scripts/game.nut"][0], gm.HANDWRITTEN)
+        rep = gm.report(tree)
+        self.assertEqual(rep["total_loc"], 3)
+        self.assertEqual(rep["source_by_language"]["Squirrel"]["handwritten"], 3)
+        self.assertEqual(rep["test_source_by_bucket"], {"handwritten": {"files": 1, "loc": 1}})
+        self.assertEqual(rep["skipped_text_by_extension"], {
+            ".tab": {"files": 1, "bytes": 9, "examples": ["levels/level.tab"]},
+        })
+
+    def test_bundled_squirrel_preserves_extensions_and_game_scripts(self) -> None:
+        for name in ("sqapi.cpp", "sqcompiler.cpp", "sqvm.cpp", "sq_extensions.cpp"):
+            self.put(f"src/squirrel/{name}", "int example;\n")
+        self.put("src/squirrel/squirrel.h", "/* Copyright (c) 2003 Alberto Demichelis */\nint sq_api;\n")
+        self.put("src/sqstdlib/sqstdio.cpp", "int sq_stdio;\n")
+        self.put("src/squirrel/demo.nut", "return 1;\n")
+        self.put("src/rpg/rules.cpp", "int team;\n")
+        self.put("other/squirrel/sqvm.cpp", "int unrelated;\n")
+        _, got = self.run_it()
+        for path in ("src/squirrel/sqvm.cpp", "src/squirrel/squirrel.h", "src/sqstdlib/sqstdio.cpp"):
+            self.assertEqual(got[path], (gm.THIRD_PARTY, "bundled Squirrel runtime source"))
+        for path in ("src/squirrel/sq_extensions.cpp", "src/squirrel/demo.nut", "src/rpg/rules.cpp",
+                     "other/squirrel/sqvm.cpp"):
+            self.assertEqual(got[path][0], gm.HANDWRITTEN)
+
     def test_every_file_in_one_bucket_and_totals_add_up(self) -> None:
         self.unity()
         self.put("Assets/Scripts/Player.cs")
@@ -50,9 +81,37 @@ class TestBuckets(TreeCase):
         self.assertEqual(got["Library/Cache/x.cs"], (gm.GENERATED, "engine build output"))
         self.assertEqual(got["Library/PackageCache/com.unity.ugui/y.cs"][0], gm.THIRD_PARTY)
         rep = gm.report(tree)
-        self.assertEqual(rep["total_loc"], 20)
-        self.assertEqual(rep["total_loc"], rep["handwritten_loc"] + rep["generated_loc"] + rep["third_party_loc"])
+        self.assertEqual(rep["total_loc"], 21)
+        self.assertEqual(rep["total_loc"], rep["handwritten_loc"] + rep["data_loc"] + rep["generated_loc"] + rep["third_party_loc"])
         self.assertEqual((rep["engine"], rep["engine_version"]), ("Unity", "2022.3.10f1"))
+
+    def test_mixed_source_and_standalone_data(self) -> None:
+        table = "int points[] = {1,\n2,\n3,\n4,\n5};\n"
+        self.put("map.cpp", ("void draw();\n" + table).encode("utf-16"))
+        self.put("data.json", '{\n"count": 2\n}\n')
+        self.put("generated.g.cs", table)
+        self.put("Assets/Plugins/DOTween/lib.cs", table)
+        tree, _ = self.run_it()
+        report = gm.report(tree)
+        self.assertEqual([tree.loc(k) for k in gm.BUCKETS], [1, 8, 5, 5])
+        self.assertEqual(report["total_loc"], 19)
+        for k in gm.BUCKETS:
+            self.assertEqual(report[k + "_loc"], sum(r["loc"] for r in report["by_rule"][k].values()))
+
+    def test_numeric_context_and_small_state(self) -> None:
+        self.put("mesh.h", "{1,2,3,4},\n" * 5)
+        self.put("clock.js", "this.time = [\n" + "0,\n" * 7 + "];\n")
+        self.put("draw.cpp", "draw(\n" + "10,\n" * 5 + "x);\n")
+        self.put("computed.cpp", "int a[] = {\n" + "10,\n" * 5 + "x + 3};\n")
+        self.put("comment.c", "/* int a[] = {\n" + "10,\n" * 5 + "}; */\n")
+        tree, _ = self.run_it()
+        self.assertEqual(tree.loc(gm.DATA), 5)
+        self.assertEqual(tree.loc(gm.HANDWRITTEN), 23)
+
+    def test_nested_numeric_rows_count_once(self) -> None:
+        self.put("map.py", "tiles = [\n[\n" + "1,2,3,\n" * 6 + "],\n]\n")
+        tree, _ = self.run_it()
+        self.assertEqual((tree.loc(), tree.data_loc, tree.loc(gm.HANDWRITTEN)), (10, 6, 4))
 
     def rules_for(self, files: dict[str, str]) -> dict[str, str]:
         """``{path: rule}`` of the files put in the third-party bucket."""
@@ -78,6 +137,17 @@ class TestBuckets(TreeCase):
             "Assets/Scripts/A/Wwise.cs": "asset provider's copyright line",
             "Assets/Scripts/SDL2-2.0.14/a.cs": "known package folder",
         })
+
+    def test_bundled_libraries_and_same_named_wrappers(self) -> None:
+        self.assertEqual(self.rules_for({
+            "audio/opus/GameVoice.cpp": CS, "Assets/Scripts/Tracy/Hud.cs": CS,
+            "libs/qoi/qoi.h": CS, "libs/libretro-common/math.c": CS,
+            "src/json.hpp": "// our game settings\n" + CS,
+            "src/qoi.h": "// Quite OK Image\n" + CS,
+            "src/glue/libretro.h": "// wrapper for our game\n" + CS,
+            "src/include/libretro.h": "// The RetroArch team\n" + CS,
+        }), {"libs/qoi/qoi.h": "general library folder", "libs/libretro-common/math.c": "general library folder",
+             "src/qoi.h": "library file confirmed by its header", "src/include/libretro.h": "library file confirmed by its header"})
 
     def test_general_libraries(self) -> None:
         found = self.rules_for({"src/sqlite3.c": CS, "src/util/stb_image.h": CS, "src/googletest-1.14.0/a.cpp": CS,

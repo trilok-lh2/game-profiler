@@ -33,8 +33,9 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 import game_metrics
+import profiler_config as config
 
-RULES_VERSION = "ai-2.2"
+RULES_VERSION = "ai-2.3"
 
 # GitHub Copilot's technical preview, the first widely available AI coding tool.
 AI_TOOLS_SINCE = datetime(2021, 6, 29, tzinfo=timezone.utc)
@@ -46,8 +47,8 @@ SIGNAL_KINDS_NEEDED = 2
 
 MAJOR_SHARE = 0.80
 BLAME_WORKERS = 6
-BLAME_MAX_FILES = int(os.environ.get("GAME_BLAME_MAX_FILES", "5000"))
-BLAME_BUDGET_SECONDS = int(os.environ.get("GAME_BLAME_TIMEOUT", "1800"))
+BLAME_MAX_FILES = config.integer("GAME_BLAME_MAX_FILES", 5000, minimum=0)
+BLAME_BUDGET_SECONDS = config.integer("GAME_BLAME_TIMEOUT", 1800, minimum=0)
 
 # Style is not judged on fewer lines than this.
 MIN_STYLE_LINES = 20
@@ -198,6 +199,7 @@ _TOKENS = {
     "slash": re.compile(_STRINGS + r"|(?P<c>//[^\n]*|/\*.*?(?:\*/|\Z))", re.S),
     "hash": re.compile(r'"""(?:.*?)"""|' + _STRINGS + r"|(?P<c>#[^\n]*)", re.S),
     "dash": re.compile(_STRINGS + r"|(?P<c>--\[\[.*?(?:\]\]|\Z)|--[^\n]*)", re.S),
+    "squirrel": re.compile(_STRINGS + r"|(?P<c>#[^\n]*|//[^\n]*|/\*.*?(?:\*/|\Z))", re.S),
 }
 
 
@@ -219,7 +221,8 @@ def parse(text: str, ext: str) -> Source:
     for line in lines:
         starts.append(starts[-1] + len(line) + 1)
     comments = [""] * len(lines)
-    pattern = _TOKENS["hash" if ext in _HASH_EXTS else "dash" if ext in _DASH_EXTS else "slash"]
+    kind = "squirrel" if ext == ".nut" else "hash" if ext in _HASH_EXTS else "dash" if ext in _DASH_EXTS else "slash"
+    pattern = _TOKENS[kind]
 
     def strip(match: re.Match[str]) -> str:
         body = match.group("c")
@@ -237,7 +240,12 @@ def parse(text: str, ext: str) -> Source:
 
 
 def leftover_lines(src: Source) -> list[int]:
-    return [i for i, line in enumerate(src.lines) if len(line) < 400 and _LEFTOVER.search(line)]
+    return [
+        i for i, (code, comment) in enumerate(zip(src.code, src.comments))
+        if len(src.lines[i]) < 400 and (
+            _LEFTOVER.search(comment) or _LEFTOVER.search(re.sub(_STRINGS, "", code))
+        )
+    ]
 
 
 def header_credit(src: Source) -> bool:
@@ -541,12 +549,12 @@ def analyse(
 
     # Setup: from when on does the repository show that an AI tool was in use?
     tool_since: datetime | None = None
-    paths = [p for p in _tree_paths(tree.root) if is_tool_path(p)]
+    paths = [p for p in _tree_paths(tree.root) if own_tool_file(p, tree)]
     banned = {p for p in paths if p.lower().endswith((".md", "rules"))
               and forbids_ai(game_metrics.read_text(tree.root / p, limit=200_000))}
     tool_seen = any(p not in banned for p in paths)
     for c in commits:
-        if any(is_tool_path(p) and to_tree_path(p) not in banned for p in c.files):
+        if any(p not in banned and own_tool_file(p, tree) for p in map(to_tree_path, c.files) if not p.startswith("\0")):
             tool_seen = True
             if c.date and (tool_since is None or c.date < tool_since):
                 tool_since = c.date
@@ -590,13 +598,17 @@ def analyse(
     for path, item in sorted(files.items()):
         src = sources[path]
         ids = blamed.get(path)
+        source_rows = [i for i in range(len(src.lines)) if i + 1 not in item.data_rows]
         if ids is None:
             change = (last_change.get(path) or {}).get("change")
-            chunks.append(Chunk(path, change, list(range(len(src.lines))), item.loc, False))
+            chunks.append(Chunk(path, change, source_rows, item.loc, False))
             continue
         rows_by_change: dict[int, list[int]] = defaultdict(list)
-        for i, change in enumerate(ids):
-            rows_by_change[change].append(i)
+        for i in source_rows:
+            rows_by_change[ids[i]].append(i)
+        if not rows_by_change:
+            chunks.append(Chunk(path, None, [], item.loc, False))
+            continue
         ordered = sorted(rows_by_change.items())
         weights = [sum(1 for i in rows if src.code[i].strip()) for _, rows in ordered]
         for (change, rows), loc in zip(ordered, split_loc(item.loc, weights)):
@@ -702,11 +714,10 @@ def _run_blame(
                 continue
             if ids is None:
                 late += 1
-            elif abs(len(ids) - len(sources[path].lines)) > 1:
+            elif len(ids) != len(sources[path].lines):
                 failed += 1
             else:
-                want = len(sources[path].lines)
-                out[path] = (ids + ids[-1:])[:want] if len(ids) < want else ids[:want]
+                out[path] = ids
     if log is not None and (failed or late or skipped):
         log.warning("blame: %s files failed, %s not reached (time or file limit); they are judged whole",
                     failed, late + skipped)

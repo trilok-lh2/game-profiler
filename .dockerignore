@@ -11,5 +11,5 @@ hg-repos
 __pycache__
 *.pyc
 .DS_Store
-test_*.py
+tests/
 README.md

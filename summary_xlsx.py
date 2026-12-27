@@ -24,6 +24,8 @@ HEADER_NOTES = {
     "date is a merge too, and work committed straight to trunk has none.",
     "review_count (Plastic code reviews)": "Plastic's closest match to pull requests. Empty for Subversion and Mercurial, "
     "which have no reviews, and for Perforce, whose reviews are in Swarm, which is not read.",
+    "total_loc": "Handwritten + data + third-party + generated LOC.",
+    "data_loc": "Standalone data, configuration and documentation plus embedded data in first-party source.",
     "handwritten_loc": "The project's own source. Can include AI-written code.",
 }
 _FORMULA_START = ("=", "+", "-", "@")

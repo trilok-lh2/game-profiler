@@ -29,6 +29,7 @@ class Steps:
         self._lock = threading.Lock()
         self._over = threading.Event()
         self._thread: threading.Thread | None = None
+        self.stage = "Setup"
         self._head = ""
         self._detail: Callable[[], str] | None = None
         self._count = ""
@@ -38,6 +39,7 @@ class Steps:
         """``detail`` is asked for a short status, such as "120 of 745 files", each time a line is due."""
         self._finish()
         with self._lock:
+            self.stage = f"Step {number}/{STEPS} {text}"
             self._head = f"[{self._label}] step {number}/{STEPS} {text}"
             self._detail, self._count = detail, ""
             self._began = self._said = time.monotonic()

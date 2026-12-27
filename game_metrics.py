@@ -1,15 +1,14 @@
-"""LoC metrics for game codebases: every code file goes in exactly one bucket.
+"""Game LOC totals use four disjoint buckets.
 
-    total_loc = third_party_loc + generated_loc + handwritten_loc
+    total_loc = handwritten_loc + data_loc + third_party_loc + generated_loc
 
-Lines are always scc "Code" lines (no blanks, no comments), so the three buckets add up exactly. The first
-matching rule wins, in this order: third party, generated, handwritten. Everything is decided by fixed rules on
-paths, manifests and file headers; no LLM is involved, and the same files always give the same numbers.
+Standalone data files count as data. Third-party and generated source keep their
+full counts. Only first-party source is split into handwritten and embedded data.
 
 "Handwritten" means the project's own source. It can include AI-written code: see ``ai_evidence.py``.
 
 What this module does that a plain scc run does not:
-  * shaders (.shader .hlsl .usf .ush .cginc .compute ...) are counted, scc skips them by default;
+  * shaders and Squirrel scripts are counted even when scc does not recognize them;
   * T4 templates (.tt) always count as C#: scc gives the extension to more than one language, picked per run;
   * committed files are counted even when a .gitignore / .ignore / .sccignore would hide them;
   * UTF-16 source (common in Unreal and Visual Studio projects) is converted to a scratch UTF-8 copy first,
@@ -33,12 +32,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-RULES_VERSION = "game-1.8"
+import embedded_data
+import openai_loc
+
+RULES_VERSION = "game-2.4"
 
 THIRD_PARTY = "third_party"
 GENERATED = "generated"
 HANDWRITTEN = "handwritten"
-BUCKETS = (THIRD_PARTY, GENERATED, HANDWRITTEN)
+DATA = "data"
+BUCKETS = (HANDWRITTEN, DATA, THIRD_PARTY, GENERATED)
 
 VCS_DIRS = {".git", ".hg", ".svn", ".plastic", ".plastic4"}
 
@@ -55,14 +58,17 @@ DATA_LANGUAGES = {
     "tex", "document type definition", "extensible stylesheet language transformations", "patch", "docker ignore",
     "systemd", "visual studio solution", "gettext translation", "po file", "module-definition",
     "macromedia extensible markup language", "xaml",
+    "godot scene", "godot resource", "tiled map", "tiled tileset",
+    "simutrans translation", "simutrans configuration", "simutrans object definitions",
 }
+GAME_DATA_EXTS = {".tscn", ".escn", ".tres", ".tmx", ".tsx", ".tab", ".dat"}
 
 # Text source extensions checked for UTF-16. Kept wide: a miss here is a file silently not counted.
 SOURCE_EXTS = {
     ".cs", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".m", ".mm", ".java", ".kt",
     ".swift", ".js", ".jsx", ".ts", ".tsx", ".lua", ".py", ".gd", ".rs", ".go", ".as", ".uc", ".uci", ".hx", ".boo",
     ".vb", ".fs", ".rb", ".php", ".pl", ".sh", ".bat", ".ps1", ".sql", ".glsl", ".vert", ".frag", ".geom", ".comp",
-    ".metal", ".wgsl", *(f".{e}" for e in SHADER_EXTS),
+    ".metal", ".wgsl", ".nut", *(f".{e}" for e in SHADER_EXTS),
 }
 
 # ── third-party evidence ────────────────────────────────────────────────────
@@ -118,6 +124,17 @@ GENERAL_LIBRARY_DIRS = {
     "tween.js", "gsap",
     # found missing in tests on real games
     "lcc", "portable-file-dialogs",
+    # Require independent package evidence. Teams write their own adapters under these names.
+    "libretro-common", "sokol", "qoi", "pl_mpeg", "fontstash", "basisu", "nanovg",
+    "tinyobjloader-c", "simdjson", "jsoncons", "rapidcsv", "minizip-ng", "libarchive",
+    "libjxl", "libavif", "libspng", "libheif", "libyuv", "libass", "libopenmpt", "libsoxr",
+    "libebur128", "speex", "opus", "vorbis", "theora", "soundtouch",
+    "tracy", "tracy-profiler", "remotery", "microprofile", "marl", "mimalloc-redirect",
+    "spirv-tools-shared", "dxc", "directx-headers", "d3d12memoryallocator", "webgpu-headers",
+    "dawn", "wgpu-native", "vma", "glmnet", "squirrel", "wren", "angelscript-sdk",
+    "steamworksnet", "unitymathematics", "unitycollections", "unity.addressables",
+    "unity.render-pipelines.core", "godot-sqlite", "godot-cpp-bindings", "godotopenxr",
+    "filament", "meshoptimizer-js", "basis_universal_transcoder", "meshopt", "assimpnet",
 }
 # Libraries that are usually dropped in as single files, wherever they are.
 _LIBRARY_FILE = re.compile(
@@ -128,6 +145,19 @@ _LIBRARY_FILE = re.compile(
 # Names that a library's file and a game's own file can share ("md5.h" is also a 3D model format). The name counts only
 # when the comments at the top of the file say it is that library.
 _CONFIRMED_FILES = [(re.compile(r"(?:^|/)(?:" + name + r")$"), re.compile(proof, re.I)) for name, proof in (
+    (r"qoi\.h", r"Quite OK Image|phoboslab\.org"),
+    (r"cgltf(?:_write)?\.h", r"jkuhlmann/cgltf|single-file glTF"),
+    (r"libretro\.h", r"libretro API header|RetroArch team"),
+    (r"json(?:_fwd)?\.hpp", r"JSON for Modern C\+\+|nlohmann/json"),
+    (r"dr_(?:mp3|wav|flac)\.h", r"mackron/dr_libs|David Reid"),
+    (r"tiny_obj_loader\.h", r"tinyobjloader|Syoyo Fujita"),
+    (r"tiny_gltf\.h", r"syoyo/tinygltf|Syoyo Fujita"),
+    (r"vk_mem_alloc\.h", r"Vulkan Memory Allocator|GPUOpen-LibrariesAndSDKs"),
+    (r"nanovg(?:_gl\d?)?\.[ch]|fontstash\.h", r"Mikko Mononen|memononen"),
+    (r"ufbx\.[ch]", r"ufbx/ufbx|UFBX -|Samuli Raivio"),
+    (r"sokol_\w+\.h", r"floooh/sokol|Andre Weissflog"),
+    (r"mikktspace\.[ch]", r"Morten S\S*rensen|Morten S\S* Mikkelsen|MikkTSpace"),
+    (r"pl_mpeg\.h", r"phoboslab|Dominic Szablewski"),
     (r"png(?:conf|libconf|priv|struct|info)?\.h|png\w*\.c", r"libpng version|PNG reference library|libpng licen[sc]e"),
     (r"jpeglib\.h|jconfig\.h|jmorecfg\.h|jerror\.h", r"Independent JPEG Group"),
     (r"zlib\.h|zconf\.h", r"'zlib' general purpose compression|zlib\.h --|zconf\.h --"),
@@ -377,6 +407,11 @@ class CodeFile:
     bucket: str = HANDWRITTEN
     rule: str = "own source"
     review: str = ""  # an ambiguous folder name this file sits under
+    data_loc: int = 0
+    data_rows: set[int] = field(default_factory=set, repr=False)  # one-based, for AI blame weights
+    data_rules: dict[str, int] = field(default_factory=dict)
+    data_review_loc: int = 0
+    data_review_rules: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -392,8 +427,19 @@ class Tree:
     unversioned_skipped: int = 0
     warnings: list[str] = field(default_factory=list)
 
+    data_files: int = 0
+    embedded_files: int = 0
+    embedded_lines: int = 0
+    analysis: str = "local"
+    skipped_text: dict[str, dict[str, Any]] = field(default_factory=dict)
+    standalone_game_data: dict[str, dict[str, int]] = field(default_factory=dict)
+
     def loc(self, bucket: str | None = None) -> int:
-        return sum(f.loc for f in self.files if bucket is None or f.bucket == bucket)
+        if bucket == DATA:
+            return self.data_loc
+        return sum(f.loc for f in self.files if bucket is None or f.bucket == bucket) + (
+            self.data_loc if bucket is None else 0
+        )
 
     def handwritten(self) -> list[CodeFile]:
         return [f for f in self.files if f.bucket == HANDWRITTEN]
@@ -499,23 +545,156 @@ def _scc(folder: Path, timeout: int) -> list[tuple[str, str, int]]:
     return out
 
 
-def _count(tree: Path, timeout: int) -> tuple[list[tuple[str, str, int]], int]:
-    """scc over the tree plus a scratch UTF-8 copy of its UTF-16 sources. Returns the rows and the copy count."""
+_SQUIRREL_TOKENS = re.compile(
+    r'@"(?:[^"]|"")*"|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|'
+    r'(?P<comment>/\*.*?(?:\*/|\Z)|//[^\r\n]*|\#[^\r\n]*)',
+    re.S,
+)
+_TEST_DIRS = {"test", "tests", "__tests__", "unit_tests", "integration_tests", "playmodetests", "editmodetests"}
+_TEST_NAME = re.compile(r"^test[_-]|(?:[._-](?:test|tests|spec)|[A-Z]\w*Tests?)$")
+_SQUIRREL_VM_FILES = set(
+    "sqapi sqarray sqbaselib sqclass sqclosure sqcompiler sqdebug sqfuncproto sqfuncstate sqlexer "
+    "sqmem sqobject sqopcodes sqpcheader sqstate sqstring sqtable squserdata squtils sqvm".split()
+)
+_SQUIRREL_LIBRARY_FILES = set(
+    "sqstdaux sqstdblob sqstdblobimpl sqstdio sqstdmath sqstdrex sqstdstream sqstdstring sqstdsystem".split()
+)
+
+
+def _bundled_squirrel(tree: Path, paths: set[str]) -> set[str]:
+    """Recognize upstream files by the VM layout and the upstream notice in its public header."""
+    sources_by_dir: dict[Path, dict[str, list[str]]] = {}
+    for rel in paths:
+        path = Path(rel)
+        if path.suffix.lower() in {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"}:
+            sources_by_dir.setdefault(path.parent, {}).setdefault(path.stem.lower(), []).append(rel)
+    bundled: set[str] = set()
+    for runtime, files in sources_by_dir.items():
+        if runtime.name.lower() != "squirrel" or not {"sqapi", "sqcompiler", "sqvm"} <= files.keys():
+            continue
+        layout = runtime.parent
+        headers = (runtime, layout, layout / "include")
+        if not any(
+            p in paths and re.search(rb"copyright[^\r\n]+alberto demichelis", _head(tree / p), re.I)
+            for parent in headers for p in [(parent / "squirrel.h").as_posix()]
+        ):
+            continue
+        components = [
+            (runtime, _SQUIRREL_VM_FILES),
+            (layout / "sqstdlib", _SQUIRREL_LIBRARY_FILES),
+            (runtime / "sqstdlib", _SQUIRREL_LIBRARY_FILES),
+            *((parent, _SQUIRREL_LIBRARY_FILES | {"squirrel", "sqconfig"}) for parent in headers),
+        ]
+        for folder, upstream_names in components:
+            for stem, files in sources_by_dir.get(folder, {}).items():
+                if stem in upstream_names:
+                    bundled.update(files)
+    return bundled
+
+
+def _looks_like_text(head: bytes) -> bool:
+    if not head:
+        return False
+    if utf16_encoding(head):
+        return True
+    # Many translations use legacy 8-bit encodings. NUL and C0 control bytes catch common binary assets.
+    return b"\0" not in head and not re.search(rb"[\x01-\x08\x0e-\x1f]", head)
+
+
+def _game_data(path: Path, rel: str, head: bytes, simutrans: bool) -> tuple[str, int] | None:
+    """Identify game data by its format or repository context, then count its visible data lines."""
+    suffix = path.suffix.lower()
+    if not _looks_like_text(head):
+        return None
+    if suffix in {".tscn", ".escn", ".tres"}:
+        text = read_text(path, limit=50_000_000)
+        heading = "gd_resource" if suffix == ".tres" else "gd_scene"
+        if not re.search(rf"(?m)^\s*\[{heading}(?:\s|\])", text[:4096]) or re.search(
+            r"(?m)^\s*(?:script/source|source_code)\s*=", text
+        ):
+            return None
+        return ("Godot resource" if suffix == ".tres" else "Godot scene",
+                sum(bool(line.strip() and not line.lstrip().startswith(";")) for line in text.splitlines()))
+    if suffix in {".tmx", ".tsx"} and re.search(
+        rb"(?s)^\s*(?:<\?xml[^>]+\?>\s*)?(?:<!--.*?-->\s*)*<" +
+        (rb"map(?:\s|>)" if suffix == ".tmx" else rb"tileset\s+[^>]*\btilewidth\s*="),
+        head.removeprefix(b"\xef\xbb\xbf"),
+    ):
+        text = read_text(path, limit=50_000_000)
+        if text:
+            visible = re.sub(r"<!--.*?-->", lambda match: "\n" * match[0].count("\n"), text, flags=re.S)
+            return ("Tiled map" if suffix == ".tmx" else "Tiled tileset",
+                    sum(bool(line.strip()) for line in visible.splitlines()))
+    if not simutrans or suffix not in {".tab", ".dat"} or not (
+        rel.startswith(("simutrans/", "themes.src/")) or rel in {"src/base.tab", "src/toolkit_text.dat", "src/script_ai_text.dat"}
+    ):
+        return None
+    text = read_text(path, limit=50_000_000)
+    if not text:
+        return None
+    if suffix == ".dat" and not re.search(r"(?im)^\s*obj\s*=", text):
+        return None
+    kind = "Simutrans object definitions" if suffix == ".dat" else (
+        "Simutrans translation" if rel.startswith("simutrans/text/") or rel == "src/base.tab" else "Simutrans configuration"
+    )
+    return kind, sum(bool(line.strip() and not line.lstrip().startswith("#")) for line in text.splitlines())
+
+
+def _count(
+    tree: Path, timeout: int, *,
+    skipped_text: dict[str, dict[str, Any]] | None = None,
+    in_scope: Callable[[str], bool] = lambda path: True,
+) -> tuple[list[tuple[str, str, int]], int]:
+    """Count SCC languages and Squirrel, and record text files missed by both counters."""
     rows = {path: (path, lang, loc) for path, lang, loc in _scc(tree, timeout)}
     converted = 0
+    simutrans = (tree / "simutrans/config/simuconf.tab").is_file() and (tree / "src/simutrans").is_dir()
     with tempfile.TemporaryDirectory(prefix="game-utf8-") as tmp:
         for root, dirs, names in os.walk(tree):
-            dirs[:] = [d for d in dirs if d not in VCS_DIRS]
-            for name in names:
-                if os.path.splitext(name)[1].lower() not in SOURCE_EXTS:
-                    continue
+            dirs[:] = sorted(d for d in dirs if d not in VCS_DIRS)
+            for name in sorted(names):
                 path = Path(root, name)
-                if path.is_symlink() or not utf16_encoding(_head(path)):
+                rel = path.relative_to(tree).as_posix()
+                ext = path.suffix.lower()
+                audit = skipped_text is not None and rel not in rows and in_scope(rel)
+                if ext not in SOURCE_EXTS and ext not in GAME_DATA_EXTS and not audit:
                     continue
-                copy = Path(tmp, path.relative_to(tree))
-                copy.parent.mkdir(parents=True, exist_ok=True)
-                copy.write_text(read_text(path, limit=50_000_000), encoding="utf-8")
-                converted += 1
+                if path.is_symlink() or not path.is_file():
+                    continue
+                head = _head(path)
+                if ext in GAME_DATA_EXTS and (data := _game_data(path, rel, head, simutrans)):
+                    rows[rel] = (rel, *data)
+                    continue
+                if ext in {".tscn", ".escn", ".tres"}:
+                    # Keep mixed resources that SCC counted under source for review.
+                    if rel in rows:
+                        rows[rel] = (rel, "Godot resource to review", rows[rel][2])
+                if ext == ".nut" and _looks_like_text(head):
+                    text = read_text(path, limit=50_000_000)
+                    if text:
+                        code = _SQUIRREL_TOKENS.sub(
+                            lambda match: "\n" * match[0].count("\n") if match["comment"] else match[0], text
+                        )
+                        rows[rel] = (rel, "Squirrel", sum(bool(line.strip()) for line in code.splitlines()))
+                        continue
+                if ext in SOURCE_EXTS and utf16_encoding(head):
+                    text = read_text(path, limit=50_000_000)
+                    if text:
+                        copy = Path(tmp, rel)
+                        copy.parent.mkdir(parents=True, exist_ok=True)
+                        copy.write_text(text, encoding="utf-8")
+                        converted += 1
+                    continue
+                if skipped_text is not None and audit and _looks_like_text(head):
+                    try:
+                        size = path.stat().st_size
+                    except OSError:
+                        continue
+                    entry = skipped_text.setdefault(ext or "(no extension)", {"files": 0, "bytes": 0, "examples": []})
+                    entry["files"] += 1
+                    entry["bytes"] += size
+                    if len(entry["examples"]) < 5:
+                        entry["examples"].append(rel)
         if converted:
             for path, lang, loc in _scc(Path(tmp), timeout):
                 rows[path] = (path, lang, loc)
@@ -869,6 +1048,8 @@ class Rules:
     def review(self, rel: str) -> str:
         """Why a handwritten file deserves a look; it stays handwritten."""
         low = rel.lower()
+        if any(name.search(low) for name, _ in _CONFIRMED_FILES):
+            return "possible library filename"
         if _OFTEN_COPIED.search(low):
             return "often copied scaling filter"
         self._plugin_manifest(rel)
@@ -888,6 +1069,9 @@ def classify(
     dependency_roots: Iterable[str] = (),
     has_oss_spdx: Callable[[Path], bool] = lambda path: False,
     ai_header: Callable[[str], bool] = lambda text: False,
+    openai_key: str = "",
+    openai_model: str = openai_loc.MODEL,
+    tick: Callable[[int, int, str], None] | None = None,
     timeout: int = 600,
     log: logging.Logger | None = None,
 ) -> Tree:
@@ -896,33 +1080,119 @@ def classify(
     ``versioned`` (repo-relative paths) drops files the repository does not hold: a local working copy often
     contains build output that was never committed."""
     engine, version, projects = detect_engine(tree)
-    rows, converted = _count(tree, timeout)
     external_dirs = list(external_dirs)
+    prefixes = tuple(d.strip("/") + "/" for d in external_dirs)
+
+    def in_scope(rel: str) -> bool:
+        return versioned is None or rel in versioned or rel.startswith(prefixes)
+
+    skipped_text: dict[str, dict[str, Any]] = {}
+    rows, converted = _count(tree, timeout, skipped_text=skipped_text, in_scope=in_scope)
+    squirrel_files = _bundled_squirrel(tree, {rel for rel, _, _ in rows if in_scope(rel)})
     rules = Rules(
         tree, projects, external_dirs=external_dirs, license_roots=license_roots,
         dependency_roots=dependency_roots, has_oss_spdx=has_oss_spdx, ai_header=ai_header,
     )
-    out = Tree(root=tree, engine=engine, engine_version=version, files=[], utf16_files=converted)
-    prefixes = tuple(d.strip("/") + "/" for d in external_dirs)
+    out = Tree(root=tree, engine=engine, engine_version=version, files=[], utf16_files=converted,
+               skipped_text=skipped_text)
+    if skipped_text:
+        ordered = sorted(skipped_text, key=lambda ext: (-skipped_text[ext]["bytes"], ext))
+        out.warnings.append(
+            f"LOC coverage: {sum(entry['files'] for entry in skipped_text.values()):,} uncounted text files "
+            f"({', '.join(ordered[:5])}). See skipped_text_by_extension in game_loc.json."
+        )
     for rel, language, loc in rows:
-        if versioned is not None and rel not in versioned and not (prefixes and rel.startswith(prefixes)):
+        if not in_scope(rel):
             out.unversioned_skipped += 1
             continue
         if language.lower() in DATA_LANGUAGES or (rel.lower().endswith(".ts") and _head(tree / rel, 200).lstrip().startswith(b"<")):
             # Qt keeps translations in XML files that are also called .ts
             out.data_loc += loc
+            out.data_files += 1
+            if Path(rel).suffix.lower() in GAME_DATA_EXTS:
+                entry = out.standalone_game_data.setdefault(language, {"files": 0, "loc": 0})
+                entry["files"] += 1
+                entry["loc"] += loc
             continue
         item = CodeFile(rel, language, loc)
         if why := rules.third_party(rel):
             item.bucket, item.rule = THIRD_PARTY, why
+        elif rel in squirrel_files:
+            item.bucket, item.rule = THIRD_PARTY, "bundled Squirrel runtime source"
         elif why := rules.generated(rel):
             item.bucket, item.rule = GENERATED, why
         else:
-            item.review = rules.review(rel)
+            item.review = ("possible script embedded in Godot resource" if language == "Godot resource to review"
+                           else rules.review(rel))
         out.files.append(item)
     _keep_own_licensed_folders(out, rules)
     _keep_own_namespace(out, rules)
     _apply_licence_headers(out, rules)
+    # Finish all provenance corrections before splitting mixed source files.
+    own = [item for item in out.handwritten() if item.loc > 0]
+
+    def sources():
+        for index, item in enumerate(own):
+            if not openai_key and item.loc < 5:
+                continue
+            path = tree / item.path
+            if path.is_symlink() or not path.resolve().is_relative_to(tree.resolve()):
+                raise RuntimeError("Source path outside checkout or symbolic link")
+            text = read_text(path, limit=50_000_000)
+            if not text:
+                if openai_key:
+                    raise openai_loc.AnalysisError(f"Cannot read source file {index+1} or file exceeds 50 MB.")
+                out.warnings.append(f"Skipped numeric data check for {item.path} (unreadable or too large)")
+                continue
+            yield index, path.suffix[1:].lower(), text
+
+    data_rows: dict[int, set[int]] = {}
+    if openai_key:
+        out.analysis = openai_model
+        if log:
+            log.info("OpenAI %s: %d source files, %d code lines", out.analysis, len(own), out.loc(HANDWRITTEN))
+        counts = openai_loc.classify(sources(), openai_key, tick, len(own), openai_model, data_rows=data_rows)
+    else:
+        for index, ext, text in sources():
+            evidence, candidates = embedded_data.payload_rows(text.encode(), ext)
+            if evidence:
+                data_rows[index] = set().union(*evidence.values())
+                own[index].data_rules = {rule: len(rows) for rule, rows in evidence.items()}
+            if candidates:
+                own[index].data_review_loc = len(set().union(*candidates.values()))
+                own[index].data_review_rules = {rule: len(rows) for rule, rows in candidates.items()}
+        counts = {index: len(rows) for index, rows in data_rows.items()}
+    for index, count in counts.items():
+        item = own[index]
+        if count > item.loc:
+            if openai_key:
+                raise openai_loc.AnalysisError(f"OpenAI exceeded scc count for source file {index+1}. Retry the project.")
+            out.warnings.append(f"Data rows exceeded scc count for {item.path}, retained as source")
+            item.data_rules.clear()
+        elif count:
+            item.data_loc = count
+            item.data_rows = data_rows.get(index, set())
+            item.loc -= count
+            out.data_loc += count
+            out.embedded_lines += count
+            out.embedded_files += 1
+    for item in out.handwritten():
+        if not item.path.lower().endswith(".lua"):
+            continue
+        path = tree / item.path
+        if path.is_symlink():
+            continue
+        visual_rows = embedded_data.cartridge_visual_rows(read_text(path, limit=50_000_000).encode())
+        extra_rows = visual_rows - item.data_rows
+        if extra_rows:
+            extra = len(extra_rows)
+            if not item.data_loc:
+                out.embedded_files += 1
+            out.embedded_lines += extra
+            out.data_loc += extra
+            item.data_loc += extra
+            item.data_rows.update(extra_rows)
+            item.data_rules["TIC-80 visual data"] = extra
     if log is not None:
         log.info(
             "loc: engine=%s total=%s handwritten=%s generated=%s third_party=%s data=%s (utf16 converted=%s)",
@@ -1014,16 +1284,32 @@ def _apply_licence_headers(tree: Tree, rules: Rules) -> None:
 def report(tree: Tree) -> dict[str, Any]:
     """The JSON detail behind the summary columns: which rule decided how many files and lines."""
     rules: dict[str, dict[str, dict[str, int]]] = {b: {} for b in BUCKETS}
+    if tree.data_files:
+        rules[DATA]["standalone data"] = {"files": tree.data_files, "loc": tree.data_loc - tree.embedded_lines}
+    if tree.embedded_files:
+        rules[DATA]["embedded data"] = {"files": tree.embedded_files, "loc": tree.embedded_lines}
+    languages: dict[str, dict[str, int]] = {}
+    tests: dict[str, dict[str, int]] = {}
     for f in tree.files:
         entry = rules[f.bucket].setdefault(f.rule, {"files": 0, "loc": 0})
         entry["files"] += 1
         entry["loc"] += f.loc
+        language = languages.setdefault(f.language, {"files": 0, **dict.fromkeys(BUCKETS, 0)})
+        language["files"] += 1
+        language[f.bucket] += f.loc
+        language[DATA] += f.data_loc
+        path = Path(f.path)
+        if _TEST_DIRS.intersection(part.lower() for part in path.parts[:-1]) or _TEST_NAME.search(path.stem):
+            test = tests.setdefault(f.bucket, {"files": 0, "loc": 0})
+            test["files"] += 1
+            test["loc"] += f.loc
     review: Counter[str] = Counter()
     for f in tree.files:
         if f.review:
             review[f.review] += f.loc
     return {
         "rules_version": RULES_VERSION,
+        "data_analysis": tree.analysis,
         "engine": tree.engine,
         "engine_version": tree.engine_version,
         "total_loc": tree.loc(),
@@ -1032,8 +1318,20 @@ def report(tree: Tree) -> dict[str, Any]:
         "third_party_loc": tree.loc(THIRD_PARTY),
         "data_loc": tree.data_loc,
         "review_loc": sum(review.values()),
+        "file_evidence": [
+            {"path": f.path, "bucket": f.bucket, "loc": f.loc, "data_loc": f.data_loc,
+             "rule": f.rule, "review": f.review,
+             **({"data_rules": f.data_rules} if f.data_rules else {}),
+             **({"data_review_loc": f.data_review_loc, "data_review_rules": f.data_review_rules} if f.data_review_loc else {})}
+            for f in tree.files if f.bucket != HANDWRITTEN or f.review or f.data_loc or f.data_review_loc
+        ],
+        "standalone_game_data": tree.standalone_game_data,
+        "data_review_loc": sum(f.data_review_loc for f in tree.files),
         "review_folders": dict(sorted(review.items(), key=lambda kv: (-kv[1], kv[0]))),
         "by_rule": {b: dict(sorted(r.items(), key=lambda kv: (-kv[1]["loc"], kv[0]))) for b, r in rules.items()},
+        "source_by_language": dict(sorted(languages.items())),
+        "test_source_by_bucket": tests,
+        "skipped_text_by_extension": dict(sorted(tree.skipped_text.items())),
         "code_files": len(tree.files),
         "utf16_files_converted": tree.utf16_files,
         "unversioned_files_skipped": tree.unversioned_skipped,

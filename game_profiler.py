@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Profile game codebases kept in Subversion, Plastic SCM (Unity Version Control), Perforce (Helix Core) or Mercurial.
 
-For each project: total, handwritten, generated and third-party lines of code, commit count, contributor count,
-development period, and rule-based evidence of AI-written code. Everything follows fixed rules; no LLM is used.
+For each project: total, handwritten, data, third-party and generated lines, commit count, contributor count,
+development period, and rule-based evidence of AI-written code. LLM_MODE controls optional OpenAI analysis.
 
 Usage:
   SVN_PASSWORD=... python game_profiler.py --svn-url https://host/svn/game/trunk --svn-user alice
@@ -36,29 +36,23 @@ from typing import Any, Callable
 
 import ai_evidence
 import game_metrics
+import openai_loc
 import game_sources
 import hg_metrics
 import p4_metrics
 import plastic_metrics
+import profiler_config as config
 import summary_xlsx
 import svn_metrics
 from progress import Steps
 
 # Extra passes at the end of a run over projects that failed with a retryable error.
-DEFAULT_END_RETRY_PASSES = 1
+DEFAULT_END_RETRY_PASSES = config.integer("EXTRACT_END_RETRY_PASSES", 1, minimum=0)
 
-
-def _env_int(name: str, default: int) -> int:
-    try:
-        return int(os.environ.get(name, "").strip() or default)
-    except ValueError:
-        return default
-
-
-# Newest commits that get line counts per file (0 = none: the log is enough), and time limits in seconds.
-COMMIT_DETAIL_LIMIT = _env_int("EXTRACT_COMMIT_DETAIL_LIMIT", 0)
-HISTORY_TIMEOUT_SECONDS = _env_int("EXTRACT_HISTORY_TIMEOUT", 900)
-SCC_TIMEOUT_SECONDS = _env_int("EXTRACT_SCC_TIMEOUT", 600)
+# Zero skips per-commit line counts.
+COMMIT_DETAIL_LIMIT = config.integer("EXTRACT_COMMIT_DETAIL_LIMIT", 0, minimum=0)
+HISTORY_TIMEOUT_SECONDS = config.integer("EXTRACT_HISTORY_TIMEOUT", 900)
+SCC_TIMEOUT_SECONDS = config.integer("EXTRACT_SCC_TIMEOUT", 600)
 RETRYABLE_ERROR_CLASSES = frozenset({"timeout", "network", "filesystem"})
 # Wording used when a write to the local disk fails, as opposed to the server refusing us.
 LOCAL_WRITE_MARKERS = ("could not write", "unable to write", "could not create", "unable to create", "cannot create",
@@ -93,6 +87,7 @@ def redact_secrets(text: str) -> str:
     if not text:
         return text
     text = URL_CREDENTIAL_RE.sub(r"\1***:***@", text)
+    text = re.sub(r"sk-[A-Za-z0-9_-]{12,}", "***", text)
     text = P4_SECRET_RE.sub(r"\1***", text)
     return AUTH_HEADER_RE.sub(r"\1***", text)
 
@@ -104,19 +99,18 @@ class RedactingFormatter(logging.Formatter):
         return redact_secrets(super().format(record))
 
 
-# total_loc = handwritten + generated + third_party.
+# total_loc = handwritten + data + third_party + generated.
 # The rules are in game_metrics.py and ai_evidence.py.
 # The brackets say what is counted, because no column here is a pull request: neither system has them by that name.
 MERGE_COLUMN = "merge_count (recorded merges)"
+LEGACY_MERGE_COLUMN = "merge_count (SVN/Plastic merges)"
 REVIEW_COLUMN = "review_count (Plastic code reviews)"
+LOC_FIELDS = ("total_loc", *(f"{bucket}_loc" for bucket in game_metrics.BUCKETS))
 SUMMARY_FIELDS = [
     "org",
     "repo",
     "vcs",
-    "total_loc",
-    "handwritten_loc",
-    "generated_loc",
-    "third_party_loc",
+    *LOC_FIELDS,
     "open_source_loc_pct",
     "commit_count",
     MERGE_COLUMN,
@@ -132,9 +126,9 @@ SUMMARY_FIELDS = [
 
 
 FIELD_SOURCES = {
-    "total_loc": "scc code lines (no blanks or comments) of code and shader files. handwritten + generated + third_party.",
-    "handwritten_loc": "The project's own source: every code file no generated or third-party rule matched. Can include "
-    "AI-written code.",
+    "total_loc": "Handwritten + data + third-party + generated LOC, excluding blanks and comments.",
+    "handwritten_loc": "First-party source after removing embedded data. Can include AI-written code.",
+    "data_loc": "Standalone data, configuration and documentation plus embedded data in first-party source.",
     "generated_loc": "Files written by a tool: generator headers and file names, engine build folders, "
     "files signed by a build tool (automake, Bison ...), minified files.",
     "third_party_loc": "Known package and vendor folders, externals from other repositories, Asset Store and marketplace "
@@ -304,7 +298,7 @@ def safe_name(name: str) -> str:
 def setup_logger(log_path: Path) -> logging.Logger:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     logger = logging.getLogger("raw_extract")
-    level_name = os.environ.get("EXTRACT_LOG_LEVEL", "INFO").strip().upper()
+    level_name = config.get("EXTRACT_LOG_LEVEL", "INFO").strip().upper()
     level = getattr(logging, level_name, logging.INFO)
     logger.setLevel(level)
     logger.handlers.clear()
@@ -312,7 +306,7 @@ def setup_logger(log_path: Path) -> logging.Logger:
     fh = logging.FileHandler(log_path, encoding="utf-8")
     fh.setFormatter(fmt)
     sh = logging.StreamHandler(sys.stdout)
-    sh.setFormatter(fmt)
+    sh.setFormatter(RedactingFormatter("%(asctime)s %(levelname)s %(message)s", "%H:%M:%S"))
     logger.addHandler(fh)
     logger.addHandler(sh)
     return logger
@@ -334,13 +328,13 @@ def _tool_version(command: list[str]) -> str:
 
 def log_runtime_diagnostics(log: logging.Logger, args: argparse.Namespace) -> None:
     """Write environment details useful for support (never includes secrets)."""
-    log.info("=== Runtime diagnostics ===")
-    log.info("python=%s", sys.version.replace("\n", " "))
-    log.info("platform=%s", sys.platform)
-    log.info("scc=%s", _tool_version(["scc", "--version"]))
-    log.info("workers=%s end_retry_passes=%s resume=%s", args.workers, args.end_retry_passes, args.resume)
-    log.info("output_dir=%s", args.output_dir)
-    log.info("=== End diagnostics ===")
+    log.debug("=== Runtime diagnostics ===")
+    log.debug("python=%s", sys.version.replace("\n", " "))
+    log.debug("platform=%s", sys.platform)
+    log.info("scc=%s data=%s workers=%s", _tool_version(["scc", "--version"]), args.data_analysis, args.workers)
+    log.debug("workers=%s end_retry_passes=%s resume=%s", args.workers, args.end_retry_passes, args.resume)
+    log.debug("output_dir=%s", args.output_dir)
+    log.debug("=== End diagnostics ===")
 
 
 def write_json(path: Path, data: Any) -> None:
@@ -350,6 +344,8 @@ def write_json(path: Path, data: Any) -> None:
 
 def classify_error(exc: BaseException) -> str:
     """Map an exception to a stable error class for skip/retry decisions."""
+    if isinstance(exc, openai_loc.AnalysisError):
+        return "openai"
     if isinstance(exc, subprocess.TimeoutExpired):
         return "timeout"
     text = str(exc).lower()
@@ -424,6 +420,7 @@ class JobCheckpoint:
 
     run_dir: Path
     total: int = 0
+    data_analysis: str = "local"
     created_at: str = ""
     updated_at: str = ""
     status_by_key: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -439,15 +436,17 @@ class JobCheckpoint:
         return self.run_dir / "summary.csv"
 
     @classmethod
-    def load_or_create(cls, run_dir: Path, total: int) -> "JobCheckpoint":
+    def load_or_create(cls, run_dir: Path, total: int, data_analysis: str = "local") -> "JobCheckpoint":
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        job = cls(run_dir=run_dir, total=total, created_at=stamp, updated_at=stamp)
+        job = cls(run_dir=run_dir, total=total, data_analysis=data_analysis, created_at=stamp, updated_at=stamp)
         if job.job_path.is_file():
             try:
                 data = json.loads(job.job_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 data = {}
             if isinstance(data, dict):
+                if data.get("data_analysis", "local") != data_analysis:
+                    raise SystemExit("Resume requires the original analysis mode and model. Restore those settings or start a new run.")
                 job.created_at = str(data.get("created_at") or stamp)
                 job.total = int(data.get("total") or total)
                 statuses = data.get("repos") or {}
@@ -465,6 +464,12 @@ class JobCheckpoint:
                     if not org or not repo:
                         continue
                     key = row_key(row)
+                    if not row.get("error") and row.get("total_loc") and not row.get("data_loc"):
+                        # Recalculate older summaries instead of inventing a zero data count.
+                        job.status_by_key.pop(key, None)
+                        continue
+                    if MERGE_COLUMN not in row and LEGACY_MERGE_COLUMN in row:
+                        row[MERGE_COLUMN] = row[LEGACY_MERGE_COLUMN]
                     job.rows_by_key[key] = dict(row)
                     if key not in job.status_by_key:
                         error = str(row.get("error") or "").strip()
@@ -561,6 +566,7 @@ class JobCheckpoint:
 
     def _persist_unlocked(self) -> None:
         payload = {
+            "data_analysis": self.data_analysis,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "total": self.total,
@@ -801,7 +807,7 @@ def plastic_connection(target: RepoTarget, log: logging.Logger | None = None) ->
         if conn is None:
             conn = plastic_metrics.PlasticConn(
                 server=key[0], user=key[1], password=os.environ.get("PLASTIC_PASSWORD", ""),
-                workingmode=os.environ.get("PLASTIC_WORKINGMODE", "UPWorkingMode"),
+                workingmode=config.get("PLASTIC_WORKINGMODE", "UPWorkingMode"),
             )
             plastic_metrics.connect(conn, log)
             _PLASTIC_CONNS[key] = conn
@@ -861,7 +867,7 @@ def svn_connection(target: RepoTarget) -> svn_metrics.SvnConn:
     return svn_metrics.SvnConn(
         user=str(info.get("user") or ""),
         password=os.environ.get("SVN_PASSWORD", ""),
-        trust_cert=os.environ.get("SVN_TRUST_SERVER_CERT", "") == "1",
+        trust_cert=config.get("SVN_TRUST_SERVER_CERT") == "1",
     )
 
 
@@ -1094,10 +1100,10 @@ def empty_summary_row(target: RepoTarget) -> dict[str, Any]:
 
 
 def process_repo(
-    target: RepoTarget, *, run_dir: Path, clones_dir: Path, log: logging.Logger
+    target: RepoTarget, *, run_dir: Path, clones_dir: Path, log: logging.Logger,
+    openai_key: str = "", openai_model: str = openai_loc.MODEL,
 ) -> dict[str, Any]:
-    """One Subversion, Plastic, Perforce or Mercurial project: file buckets, history totals and AI evidence, by fixed
-    rules."""
+    """Extract a project on any supported VCS with optional OpenAI data classification."""
     slug = safe_name(target.full_name.replace("/", "__"))
     project_dir = run_dir / "projects" / slug
     project_dir.mkdir(parents=True, exist_ok=True)
@@ -1131,7 +1137,7 @@ def process_repo(
                        tree_source=source.tree_source, merge_commits=source.merges, code_reviews=source.reviews)
         write_json(project_dir / "game_history.json", history)
 
-        steps.start(5, "Counting and sorting the lines of code")
+        steps.start(5, "Counting lines and analysing data with OpenAI" if openai_key else "Counting and sorting lines locally")
         tree = game_metrics.classify(
             source.tree,
             external_dirs=source.external_dirs,
@@ -1140,6 +1146,7 @@ def process_repo(
             dependency_roots=_collect_lockfile_backed_dep_roots(source.tree),
             has_oss_spdx=_file_has_oss_spdx,
             ai_header=ai_evidence.credits_ai,
+            openai_key=openai_key, openai_model=openai_model, tick=steps.tick,
             timeout=SCC_TIMEOUT_SECONDS,
             log=log,
         )
@@ -1166,7 +1173,7 @@ def process_repo(
         write_json(project_dir / "ai_evidence.json", evidence)
         tree.warnings.extend(source.finish())
 
-        row.update({k: loc[k] for k in ("total_loc", "handwritten_loc", "generated_loc", "third_party_loc")})
+        row.update({k: loc[k] for k in LOC_FIELDS})
         row.update({MERGE_COLUMN: source.merges, REVIEW_COLUMN: "" if source.reviews is None else source.reviews})
         row.update(
             commit_count=history["total_commits"], contributor_count=history["contributor_count"],
@@ -1181,9 +1188,9 @@ def process_repo(
                  row["handwritten_loc"], row["commit_count"], row["vibe_coded"])
     except Exception as exc:
         steps.close(finished=False)
-        row["error"] = redact_secrets(str(exc))[:500]
+        row["error"] = f"{steps.stage}: " + " ".join(redact_secrets(str(exc)).split())[:450]
         row["error_class"] = classify_error(exc)
-        log.exception("FAIL %s [%s]: %s", target.full_name, row["error_class"], row["error"])
+        log.error("FAIL %s [%s]: %s", target.full_name, row["error_class"], row["error"], exc_info=log.isEnabledFor(logging.DEBUG))
     finally:
         if source is not None:
             source.cleanup()
@@ -1336,8 +1343,9 @@ def run_passes(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--openai", action="store_true", help="Send first-party source to OpenAI for data LOC classification using OPENAI_API_KEY")
     parser.add_argument("--output-dir", type=Path, default=Path("outputs/raw-extracts"))
-    parser.add_argument("--workers", type=int, default=4, help="Projects processed at the same time")
+    parser.add_argument("--workers", type=int, default=config.WORKERS, help="Projects processed at the same time")
     parser.add_argument("--resume", type=Path, default=None, help="Run folder to continue; finished projects are kept")
     parser.add_argument("--end-retry-passes", type=int, default=DEFAULT_END_RETRY_PASSES,
                         help="Extra passes at the end over projects that failed on a timeout, network or disk error")
@@ -1400,14 +1408,23 @@ def main() -> int:
                         "repeat a run exactly on any clone that has them")
     parser.add_argument("--ui", action="store_true", help="Open the local browser interface")
     parser.add_argument("--ui-host", default="127.0.0.1")
-    parser.add_argument("--ui-port", type=int, default=8766)
+    parser.add_argument("--ui-port", type=int, default=config.integer("UI_PORT", 8766, maximum=65535))
     args = parser.parse_args()
+    try:
+        settings = openai_loc.Settings.load()
+        # VCS clients and other subprocesses do not need the API key.
+        os.environ.pop("OPENAI_API_KEY", None)
+        if args.ui and args.openai:
+            parser.error("Select OpenAI in the runner or set LLM_MODE=required.")
+        if args.ui:
+            from game_ui import serve
 
-    if args.ui:
-        from game_ui import serve
-
-        serve(host=args.ui_host, port=args.ui_port)
-        return 0
+            serve(host=args.ui_host, port=args.ui_port, settings=settings)
+            return 0
+        key = settings.select_key(args.openai)
+    except ValueError as exc:
+        parser.error(str(exc))
+    args.data_analysis = analysis = settings.model if key else "local"
 
     if args.workers < 1 or args.end_retry_passes < 0:
         raise SystemExit("--workers must be at least 1 and --end-retry-passes at least 0")
@@ -1467,9 +1484,9 @@ def main() -> int:
     # Emit early so the UI can offer partial downloads while the run is active.
     print(f"JOB_DIR={run_dir}", flush=True)
 
-    checkpoint = JobCheckpoint.load_or_create(run_dir, total=len(all_targets))
+    checkpoint = JobCheckpoint.load_or_create(run_dir, total=len(all_targets), data_analysis=analysis)
     targets, skipped_ok, skipped_failed = filter_targets_for_resume(
-        all_targets, checkpoint, retry_failed=False, retry_all_failed=False
+        all_targets, checkpoint, retry_failed=bool(args.resume), retry_all_failed=True
     )
     if args.resume:
         log.info("Resume: %s pending, %s done, %s failed earlier", len(targets), skipped_ok, skipped_failed)
@@ -1482,7 +1499,7 @@ def main() -> int:
     checkpoint.write_summary()
     run_passes(
         targets, checkpoint, workers=args.workers, retry_passes=args.end_retry_passes, log=log, retry_pool=all_targets,
-        process_kwargs=dict(run_dir=run_dir, clones_dir=clones_dir, log=log),
+        process_kwargs=dict(run_dir=run_dir, clones_dir=clones_dir, log=log, openai_key=key, openai_model=settings.model),
     )
 
     rows = checkpoint.rows()
@@ -1494,11 +1511,12 @@ def main() -> int:
         log.exception("summary.xlsx could not be written; summary.csv is unaffected")
     failures = [{k: row.get(k) for k in ("org", "repo", "error", "error_class")} for row in rows if row.get("error")]
     write_json(logs_dir / "failures.json", failures)
-    for failure in failures:
-        log.error("Failed: %s [%s]: %s", row_key(failure), failure["error_class"] or "unknown", failure["error"])
+    if failures:
+        log.error("%d failed project(s). See logs/failures.json for the stage and reason.", len(failures))
+    resume_option = " --openai" if key else ""
     (logs_dir / "SUPPORT.txt").write_text(
         "If you need help with this run, send logs/extract.log, logs/failures.json, job.json and manifest.json.\n\n"
-        f"To continue an interrupted or partial run:\n  python game_profiler.py --resume {run_dir}\n",
+        f'To continue an interrupted or partial run:\n  python game_profiler.py{resume_option} --resume "{run_dir}"\n',
         encoding="utf-8",
     )
     hg_metrics.remove_tree(clones_dir)  # a view a killed run left there is unlinked first, never deleted through
@@ -1512,6 +1530,7 @@ def main() -> int:
         "failed": progress["failed"],
         "error_classes": progress["error_classes"],
         "summary_csv": str(summary_path),
+        "data_analysis": analysis,
         "loc_rules_version": game_metrics.RULES_VERSION,
         "ai_rules_version": ai_evidence.RULES_VERSION,
         "ai_tools_since": ai_evidence.AI_TOOLS_SINCE.date().isoformat(),

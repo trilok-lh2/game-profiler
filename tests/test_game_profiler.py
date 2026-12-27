@@ -22,7 +22,7 @@ from unittest import mock
 import game_profiler as gp
 import game_sources
 import svn_metrics as sv
-from test_svn_metrics import HAVE_SVN, svn
+from tests.test_svn_metrics import HAVE_SVN, svn
 
 HAVE_SCC = shutil.which("scc") is not None
 SECRET = "launchCodeForLevelNine"
@@ -30,7 +30,7 @@ SECRET = "launchCodeForLevelNine"
 
 def run_cli(out: Path, *args: str, env: dict[str, str] | None = None, ok: bool = True) -> subprocess.CompletedProcess:
     proc = subprocess.run([sys.executable, str(Path(gp.__file__)), "--output-dir", str(out), *args],
-                          capture_output=True, text=True, timeout=300, env={**os.environ, **(env or {})})
+                          capture_output=True, text=True, timeout=300, env={**os.environ, "LLM_MODE": "disabled", "OPENAI_API_KEY": "", **(env or {})})
     if ok and proc.returncode != 0:
         raise AssertionError(proc.stdout[-3000:] + proc.stderr[-3000:])
     return proc
@@ -43,6 +43,25 @@ def result(out: Path) -> tuple[Path, dict[str, str], dict[str, dict]]:
     assert len(rows) == 1, rows
     detail = {p.name: json.loads(p.read_text()) for p in run.glob("projects/*/*.json")}
     return run, rows[0], detail
+
+
+class TestResumeCompatibility(unittest.TestCase):
+    def test_old_merge_count_survives_summary_rewrite(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            summary = root / "summary.csv"
+            summary.write_text(
+                f"org,repo,vcs,{gp.LEGACY_MERGE_COLUMN},error\n"
+                "svnhost,legacy,subversion,7,\nplastichost,old,plastic,0,\n",
+                encoding="utf-8",
+            )
+            checkpoint = gp.JobCheckpoint.load_or_create(root, total=2)
+            self.assertEqual(len(checkpoint.completed_ok_keys()), 2)
+            checkpoint.write_summary()
+            with summary.open(encoding="utf-8", newline="") as handle:
+                rows = {row["repo"]: row for row in csv.DictReader(handle)}
+            self.assertEqual(rows["legacy"][gp.MERGE_COLUMN], "7")
+            self.assertEqual(rows["old"][gp.MERGE_COLUMN], "0")
 
 
 @unittest.skipUnless(HAVE_SVN and HAVE_SCC, "svn, svnadmin or scc not installed")
@@ -90,8 +109,8 @@ class TestSvnGame(unittest.TestCase):
 
     def check(self, row: dict[str, str]) -> None:
         self.assertEqual(row["error"], "")
-        got = {k: row[k] for k in ("total_loc", "handwritten_loc", "generated_loc", "third_party_loc")}
-        self.assertEqual(got, {"total_loc": "9", "handwritten_loc": "5", "generated_loc": "1", "third_party_loc": "3"})
+        got = {k: row[k] for k in ("total_loc", "handwritten_loc", "data_loc", "generated_loc", "third_party_loc")}
+        self.assertEqual(got, {"total_loc": "10", "handwritten_loc": "5", "data_loc": "1", "generated_loc": "1", "third_party_loc": "3"})
         self.assertEqual(row["commit_count"], "5")  # r1, r3, r4, r5, r6: every branch, not the other project
         self.assertEqual(row[gp.MERGE_COLUMN], "1")  # r6; the branch creation r4 is not a merge
         self.assertEqual(row[gp.REVIEW_COLUMN], "")  # Subversion has no code reviews
@@ -106,6 +125,16 @@ class TestSvnGame(unittest.TestCase):
             run, row, detail = result(Path(tmp))
             self.check(row)
             self.assertEqual(list(row), gp.SUMMARY_FIELDS)
+            for key in gp.LOC_FIELDS:
+                self.assertEqual(int(row[key]), detail["game_loc.json"][key])
+            import openpyxl
+            book = openpyxl.load_workbook(run / "summary.xlsx", read_only=True)
+            try:
+                headers, values = book.active.values
+                cells = dict(zip(headers, values))
+                self.assertEqual([cells[k] for k in gp.LOC_FIELDS], [10, 5, 1, 3, 1])
+            finally:
+                book.close()
             self.assertEqual(set(detail), {"game_loc.json", "game_history.json", "ai_evidence.json"})
             self.assertFalse((run / "clones").exists())
             self.assertTrue((run / "summary.xlsx").is_file())
@@ -127,6 +156,31 @@ class TestSvnGame(unittest.TestCase):
             run_cli(Path(tmp), "--svn-url", f"{self.url}/game")
             self.check(result(Path(tmp))[1])
 
+    def test_signed_geometry_edit_does_not_inherit_handwritten_loc(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            subprocess.run(["svnadmin", "create", str(repo)], check=True)
+            url = f"{repo.as_uri()}/trunk"
+            svn("mkdir", "-q", "-m", "layout", url)
+            wc = root / "wc"
+            svn("checkout", "-q", url, str(wc))
+            payload = "".join(f" {i}, {i + 1}, {i + 2},\n" for i in range(1, 19, 3))
+            original = "static int track[] = {\n" + payload + "};\nint lap(void) { return 1; }\n"
+            src = wc / "track.c"
+            src.write_text(original)
+            svn("add", "-q", "track.c", cwd=wc)
+            svn("commit", "-q", "-m", "track and lap logic", cwd=wc)
+            src.write_text(original.replace(payload, payload.replace(" 1, 2, 3,", " 40, 41, 42,")))
+            svn("commit", "-q", "-m", "Adjust track geometry\n\nCo-Authored-By: Claude <noreply@anthropic.com>", cwd=wc)
+            out = root / "out"
+            run_cli(out, "--svn-url", url)
+            _, row, detail = result(out)
+            self.assertEqual((row["error"], row["data_loc"]), ("", "6"))
+            evidence = detail["ai_evidence.json"]
+            self.assertEqual((evidence["ai_signed_commits"], evidence["flagged_loc"]), (1, 0))
+            self.assertEqual(evidence["blame_coverage_pct"], 100.0)
+
     def test_local_working_copy_is_not_changed(self) -> None:
         stray = self.wc / "Assets" / "Stray.cs"
         stray.write_text("int never_committed;\n")
@@ -143,7 +197,7 @@ class TestSvnGame(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             run_cli(Path(tmp), "--svn-url", f"{self.url}/game/trunk/ProjectSettings")
             row = result(Path(tmp))[1]
-            self.assertEqual((row["error"], row["commit_count"], row["total_loc"]), ("", "1", "0"))
+            self.assertEqual((row["error"], row["commit_count"], row["total_loc"]), ("", "1", "1"))
 
     def test_refused_arguments(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -237,7 +291,7 @@ class TestSvnLayout(unittest.TestCase):
 
 
 CM = r'''#!/usr/bin/env python3
-import os, re, sys
+import os, re, shutil, sys
 FS, RS = "\x1f", "\x1e"
 a = sys.argv[1:]
 CS = [(0, "server", "2019-01-01T00:00:00+00:00", "/main", "root"),
@@ -283,6 +337,8 @@ elif a[0] == "switch":
 elif a[0] == "update":
     os.makedirs(os.path.join(a[1], "Assets"), exist_ok=True)
     open(os.path.join(a[1], "Assets", "Hero.cs"), "w").write(HERO)
+    if os.environ.get("CM_LEGACY_TREE"):
+        shutil.copytree(os.environ["CM_LEGACY_TREE"], a[1], dirs_exist_ok=True)
 '''
 
 
@@ -324,6 +380,48 @@ class TestPlasticGame(unittest.TestCase):
         self.assertEqual(row[gp.REVIEW_COLUMN], "")  # not 0: nobody knows the number
         self.assertIn("code reviews could not be read", row["warnings"])
         self.assertIsNone(detail["game_history.json"]["code_reviews"])
+
+    @unittest.skipUnless(HAVE_SVN, "svn or svnadmin not installed")
+    def test_legacy_snapshot_agrees_across_vcs(self) -> None:
+        """Run the same mixed-format tree through real SVN and the Plastic CLI fixture."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            seed = root / "seed"
+            files = {
+                "Assets/Hero.cs": b"int a;\nint b;\nint c;\n",
+                "src/renderer.c": (b"static const int points[] = {\n1, 2, 3,\n4, 5, 6,\n7, 8, 9,\n"
+                                   b"10, 11, 12,\n13, 14, 15,\n16, 17, 18\n};\n"),
+                "src/legacy header.h": "/* old Windows tool */\r\nint legacy;\r\n".encode("utf-16"),
+                "tests/legacy smoke.nut": b"# old test\r\nreturn true;\r\n",
+                "vendor/compat.c": b"int compat_call;\n",
+                "src/generated.h": b"// Generated by asset tool. DO NOT EDIT.\nint generated_table;\n",
+                "assets/fr.tab": b"# localisation\nPr\xe9f\xe9rences\n",
+                "assets/mesh.rawgeom": b"\x00\x01\x02\x7f",
+            }
+            for name, contents in files.items():
+                destination = seed / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(contents)
+            repo = root / "repo"
+            subprocess.run(["svnadmin", "create", str(repo)], check=True)
+            url = f"{repo.as_uri()}/trunk"
+            svn("import", "-q", "-m", "import legacy game", str(seed), url)
+            out = root / "out"
+            run_cli(out, "--svn-url", url)
+            run, svn_row, svn_detail = result(out)
+            plastic_row, plastic_detail = self.run_plastic(env={"CM_LEGACY_TREE": str(seed)})
+            self.assertTrue(gp.zip_path_for(run).is_file())
+            self.assertEqual(svn_row["error"], "")
+            self.assertEqual({k: svn_row[k] for k in gp.LOC_FIELDS}, {k: plastic_row[k] for k in gp.LOC_FIELDS})
+            for detail in (svn_detail, plastic_detail):
+                loc = detail["game_loc.json"]
+                self.assertEqual(loc["total_loc"], sum(loc[f"{bucket}_loc"] for bucket in (
+                    "handwritten", "data", "third_party", "generated",
+                )))
+                self.assertEqual(loc["utf16_files_converted"], 1)
+                self.assertEqual(loc["data_loc"], 6)
+                self.assertEqual(loc["test_source_by_bucket"], {"handwritten": {"files": 1, "loc": 1}})
+                self.assertEqual(set(loc["skipped_text_by_extension"]), {".tab"})
 
     def test_projects_starting_together_share_one_login(self) -> None:
         logins = []

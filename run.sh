@@ -59,6 +59,8 @@ if [[ ! -x .venv/bin/python ]]; then
   "$PYBIN" -m venv .venv
   .venv/bin/python -m pip install -q --upgrade pip
   .venv/bin/python -m pip install -q -r requirements.txt || { rm -rf .venv; echo "pip install failed."; exit 1; }
+elif ! .venv/bin/python -c "import tree_sitter" 2>/dev/null; then
+  .venv/bin/python -m pip install -q -r requirements.txt || exit 1
 fi
 
 if ! command -v scc >/dev/null; then
@@ -178,5 +180,5 @@ if ! command -v cm >/dev/null && [[ ${SETUP_PLASTIC:-} != 0 ]]; then
   fi
 fi
 
-echo "starting UI on http://127.0.0.1:8766  (Ctrl+C to stop)"
+echo "starting UI  (Ctrl+C to stop)"
 PYTHONUNBUFFERED=1 exec .venv/bin/python game_profiler.py --ui "$@"

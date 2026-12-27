@@ -307,7 +307,7 @@ P4_TEXT_ASSET_EXTS = frozenset({
     ".unity", ".prefab", ".asset", ".mat", ".anim", ".controller", ".overridecontroller", ".physicmaterial",
     ".physicsmaterial2d", ".mask", ".playable", ".signal", ".lighting", ".terrainlayer", ".mixer", ".rendertexture",
     ".flare", ".guiskin", ".fontsettings", ".spriteatlas", ".spriteatlasv2", ".brush", ".cubemap", ".giparams",
-    ".preset", ".shadervariants", ".tres", ".fbx", ".obj", ".dae", ".ma", ".mtl", ".ply", ".stl", ".gltf",
+    ".preset", ".shadervariants", ".fbx", ".obj", ".dae", ".ma", ".mtl", ".ply", ".stl", ".gltf",
 })
 
 
@@ -344,6 +344,9 @@ def p4_needs_content(rel: str, ftype: str) -> bool:
         return True
     exts, names = scc_known_names()
     if ext in exts or name in names or ext in game_metrics.SOURCE_EXTS:
+        return True
+    # Download verified-format scene and map sources for the data counter, even when Perforce labels them binary.
+    if ext in game_metrics.GAME_DATA_EXTS - {".tab", ".dat"}:
         return True
     if ext in P4_TEXT_ASSET_EXTS:
         return False

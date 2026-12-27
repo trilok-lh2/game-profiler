@@ -17,7 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 import game_ui as ui
-import test_p4_metrics as t
+from tests import test_p4_metrics as t
 
 SECRET = "UI-Secret-Pass-77"
 
@@ -115,7 +115,8 @@ class UiAgainstP4dTests(unittest.TestCase):
         for p in cls.patches:
             p.start()
         cls.port = _free_port()
-        cls.http = ui.LocalHTTPServer(("127.0.0.1", cls.port), ui.Handler)
+        cls.http = ui.LocalHTTPServer(("127.0.0.1", cls.port), ui.Handler,
+                                      settings=ui.openai_loc.Settings(mode="disabled"))
         threading.Thread(target=cls.http.serve_forever, daemon=True).start()
         cls.conn = {"p4_port": srv.port, "p4_user": "reader", "p4_password": t.READER_PASSWORD}
 

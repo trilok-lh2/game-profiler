@@ -33,9 +33,10 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 import game_metrics
+import profiler_config as config
 
-PLASTIC_LINES_LIMIT = int(os.environ.get("PLASTIC_LINES_LIMIT", "50000"))
-PLASTIC_CAT_MAX_BYTES = int(os.environ.get("PLASTIC_CAT_MAX_BYTES", str(2 * 1024 * 1024)))
+PLASTIC_LINES_LIMIT = config.integer("PLASTIC_LINES_LIMIT", 50000, minimum=0)
+PLASTIC_CAT_MAX_BYTES = config.integer("PLASTIC_CAT_MAX_BYTES", 2 * 1024 * 1024, minimum=0)
 LINES_WORKERS = 8
 LOG_CHANGESETS = 2000  # changesets per `cm log` call, so one answer stays small on a large repository
 ACTIONS = {"A": "added", "C": "modified", "D": "deleted", "M": "moved"}

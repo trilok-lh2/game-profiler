@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import html
 import json
+import html
 import logging
 import os
 import platform
@@ -27,6 +28,9 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
+
+import openai_loc
+import profiler_config as config
 
 ROOT = Path(__file__).resolve().parent
 EXTRACTOR = ROOT / "game_profiler.py"
@@ -117,7 +121,7 @@ def redact_command_for_logs(command: list[str]) -> list[str]:
 def safe_form_settings_for_logs(settings: dict[str, Any] | None) -> dict[str, Any]:
     if not settings:
         return {}
-    blocked = {"password", "svn_password", "plastic_password", P4_PASSWORD_FIELD}
+    blocked = {"openai_api_key", "password", "svn_password", "plastic_password", P4_PASSWORD_FIELD}
     return {
         key: value
         for key, value in settings.items()
@@ -240,7 +244,7 @@ def extract_form_settings(fields: dict[str, list[str]]) -> dict[str, Any]:
         "plastic_server": text("plastic_server"),
         "plastic_user": text("plastic_user"),
         "plastic_tree_source": "local" if text("plastic_tree_source") == "local" else "download",
-        "workers": text("workers") or "4",
+        "workers": text("workers") or str(config.WORKERS),
         "resume_run_dir": text("resume_run_dir"),
         "selected_repos": "\n".join(extract_selected_repos(fields)),
         "manual_repos": "\n".join(parse_repo_selectors(text("manual_repos"))),
@@ -301,8 +305,8 @@ def compute_progress(log_lines: list[str], run_dir: str | None = None) -> dict[s
                 total = int(payload.get("total") or total or 0)
                 progress = payload.get("progress") or {}
                 if isinstance(progress, dict):
-                    completed = int(progress.get("ok") or completed)
-                    failed = int(progress.get("failed") or failed)
+                    completed = int(progress.get("ok", completed))
+                    failed = int(progress.get("failed", failed))
                 repos = payload.get("repos") or {}
                 if isinstance(repos, dict):
                     error_classes = {}
@@ -348,12 +352,14 @@ def find_resumable_runs(limit: int = 8) -> list[dict[str, Any]]:
         total = 0
         ok = 0
         failed = 0
+        analysis = "local"
         if job_path.is_file():
             try:
                 payload = json.loads(job_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 payload = {}
             if isinstance(payload, dict):
+                analysis = payload.get("data_analysis", "local")
                 total = int(payload.get("total") or 0)
                 progress = payload.get("progress") or {}
                 if isinstance(progress, dict):
@@ -372,6 +378,7 @@ def find_resumable_runs(limit: int = 8) -> list[dict[str, Any]]:
             {
                 "run_dir": str(run_dir),
                 "name": run_dir.name,
+                "data_analysis": analysis,
                 "total": total,
                 "ok": ok,
                 "failed": failed,
@@ -617,15 +624,10 @@ def run_extraction(command: list[str], env_overrides: dict[str, str] | None = No
             f"run_dir={run_dir!r} repos_failed={repos_failed!r}"
         )
         if returncode != 0:
-            add_log(
-                "Run failed. Click “Download support logs” and send that zip "
-                f"(or send {UI_LOG_PATH} and the run’s logs/extract.log)."
-            )
-            set_state(
-                last_error=(
-                    "Analysis failed. Download support logs and send them for help."
-                )
-            )
+            reason = next((line.split("FAIL ", 1)[1] for line in reversed(log_lines) if "FAIL " in line), "")
+            if not reason and log_lines:
+                reason = log_lines[-1][:500]
+            set_state(last_error=reason or "Analysis failed. Check the run log.")
     except Exception as exc:
         ui_log("Unable to start extraction", exc=exc)
         set_state(
@@ -651,7 +653,7 @@ def default_plastic_workspaces_dir() -> str:
     """Folder of already-updated Plastic workspaces named after their repositories, used instead of downloading."""
     return os.environ.get(
         "DEFAULT_PLASTIC_WORKSPACES_DIR",
-        "/data/plastic-workspaces" if is_docker_mode() else str((ROOT / "plastic-workspaces").resolve()),
+        "/data/plastic-workspaces" if is_docker_mode() else str((ROOT / config.get("LOCAL_PLASTIC_WORKSPACES_DIR", "plastic-workspaces")).resolve()),
     )
 
 
@@ -659,7 +661,7 @@ def default_svn_workingcopies_dir() -> str:
     """Folder of already-updated Subversion working copies (mounted read-only in Docker), used instead of exporting."""
     return os.environ.get(
         "DEFAULT_SVN_WORKINGCOPIES_DIR",
-        "/data/svn-workingcopies" if is_docker_mode() else str((ROOT / "svn-workingcopies").resolve()),
+        "/data/svn-workingcopies" if is_docker_mode() else str((ROOT / config.get("LOCAL_SVN_WORKINGCOPIES_DIR", "svn-workingcopies")).resolve()),
     )
 
 
@@ -1346,7 +1348,25 @@ def live_log_path() -> Path | None:
     return candidate if candidate.is_file() and is_under_archive(candidate) else None
 
 
-def page() -> str:
+def analysis_fields(settings: openai_loc.Settings) -> str:
+    if settings.mode == "disabled":
+        return '<p class="notice">Local analysis only. OpenAI is disabled in configuration.</p>'
+    choice = ""
+    if settings.mode == "required":
+        note = "OpenAI analysis is required. " + ("A key is configured." if settings.key else "Enter a key below.")
+    elif settings.key:
+        note = "Leave unchecked and blank for local analysis. Entering a key overrides the configured key and enables OpenAI."
+        choice = '<label><input type="checkbox" name="use_openai" value="1" autocomplete="off"> Use the configured OpenAI key for this run</label>'
+    else:
+        note = "Leave blank to run locally. Enter a key to use OpenAI."
+    return f"""<label class="field" for="openai-key">OpenAI API key · {settings.mode} analysis</label>
+    {choice}
+    <input id="openai-key" name="openai_api_key" type="password" autocomplete="off" spellcheck="false" aria-describedby="openai-note">
+    <p class="notice" id="openai-note">{note} OpenAI analysis sends first-party source to {html.escape(settings.model)}
+    to separate data from handwritten code. API charges apply. Use only with permission to share the code.</p>"""
+
+
+def page(settings: openai_loc.Settings | None = None) -> str:
     docker_notice = ""
     if is_docker_mode():
         docker_notice = '<p class="notice"><strong>Docker mode:</strong> results are written to <code>./outputs/raw-extracts</code>.</p>'
@@ -1461,7 +1481,7 @@ def page() -> str:
   .form-error{color:var(--bad);font-weight:500;font-size:14px;margin-top:10px}
   .run-meta{font-family:var(--mono);font-size:12px;color:var(--muted);margin-top:6px}
   .progress-wrap{margin-top:12px;height:6px;background:var(--panel-2);border-radius:100px;overflow:hidden}
-  #progress-bar{height:100%;width:0%;background:var(--accent);transition:width 1.1s var(--ease)}
+  #progress-bar{height:100%;width:0%;background:var(--ok);transition:width 1.1s var(--ease)}
   #progress-label{font-family:var(--mono);font-size:12px;color:var(--muted);margin-top:6px}
   textarea{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:var(--r-input);font:inherit;font-family:var(--mono);font-size:13px;background:transparent;color:var(--fg);min-height:104px;resize:vertical;transition:border-color .2s}
   .inline-actions{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:8px 0 12px}
@@ -1497,10 +1517,10 @@ def page() -> str:
   <img src="/logo.svg" alt="LH2 AI Labs" class="brand-logo">
   <span class="brand-name">LH2 AI Labs</span>
   <h1>Game <em>Profiler</em></h1>
-  <span class="sub">metadata archive &middot; local analysis</span>
+  <span class="sub">metadata archive &middot; local by default</span>
 </header>
 <main>
-<p class="lead">Counts total, handwritten, generated and third-party code, commits, contributors and the development period of a game project, and looks for signs of AI-written code with fixed rules. Source code is analysed locally and is not included in the output zip; commit metadata is kept.</p>
+<p class="lead">Counts total, handwritten, data, third-party and generated lines, commits, contributors and the development period of a game project, and looks for signs of AI-written code with fixed rules. Local analysis is the default. The archive contains commit metadata and reports, with source files excluded.</p>
 __DOCKER_NOTICE__
 <form id="extract-form" method="post" action="/start">
 <input type="hidden" name="csrf_token" value="__CSRF_TOKEN__">
@@ -1542,7 +1562,8 @@ __DOCKER_NOTICE__
     <div id="repo-picker" class="repo-picker"><p class="picker-empty">Load repositories to choose which ones to include.</p></div>
     <p class="notice" id="repo-selection-help"></p>
   </div>
-  <label class="field">Parallel workers</label><input name="workers" type="number" value="4" min="1" max="20">
+  __ANALYSIS_FIELDS__
+  <label class="field">Parallel workers</label><input name="workers" type="number" value="__WORKERS__" min="1" max="20">
   <div id="resume-card" style="margin-top:18px">
     <label class="field">Resume previous run</label>
     <select name="resume_run_dir" id="resume-run-dir"><option value="">Start a new run</option></select>
@@ -1735,7 +1756,7 @@ function readFormSettings(){
     plastic_server:data.get('plastic_server')||'',
     plastic_user:data.get('plastic_user')||'',
     plastic_tree_source:data.get('plastic_tree_source')||'download',
-    workers:data.get('workers')||'4',
+    workers:data.get('workers')||'__WORKERS__',
     resume_run_dir:data.get('resume_run_dir')||'',
     selected_repos:getSelectedRepos().join('\\n'),
     manual_repos:getManualRepos().join('\\n'),
@@ -1754,7 +1775,7 @@ function restoreFormSettings(settings){
   setValue('plastic_server', settings.plastic_server||'');
   setValue('plastic_user', settings.plastic_user||'');
   setValue('plastic_tree_source', settings.plastic_tree_source||'download');
-  setValue('workers', settings.workers||'4');
+  if (!__WORKERS_CONFIGURED__) setValue('workers', settings.workers||'__WORKERS__');
   setValue('manual_repos', settings.manual_repos||'');
   savedRepoChecks=new Set((settings.selected_repos||'').split(/\\n+/).filter(Boolean));
   if (window.p4RestoreSettings) p4RestoreSettings(settings);
@@ -1782,7 +1803,7 @@ async function loadResumableRuns(){
     runs.forEach(run=>{
       const opt=document.createElement('option');
       opt.value=run.run_dir;
-      opt.textContent=run.name+' · ok '+run.ok+' · failed '+run.failed+' · pending '+run.pending;
+      opt.textContent=run.name+' · '+(run.data_analysis||'local')+' · ok '+run.ok+' · failed '+run.failed+' · pending '+run.pending;
       select.appendChild(opt);
     });
     if (current && [...select.options].some(o=>o.value===current)) select.value=current;
@@ -1831,6 +1852,8 @@ document.querySelector('#extract-form').addEventListener('submit', async (event)
     const response=await fetch('/start', {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body});
     const text=await response.text();
     if (!response.ok) { showFormError(text || 'Unable to start analysis.'); toast(text || 'Unable to start analysis.', 'error', 'Could not start'); if (startBtn) startBtn.disabled=false; return; }
+    if (form.elements.openai_api_key) form.elements.openai_api_key.value='';
+    if (form.elements.use_openai) form.elements.use_openai.checked=false;
     persistFormSettings(readFormSettings());
     window.loadedSummary=false;
   } catch (err) {
@@ -1872,7 +1895,7 @@ async function refresh(){
     const totalFailure = data.phase==='failed'
       || (data.returncode!=null && data.returncode!==0 && data.returncode!==2)
       || (ok===0 && failed>0);
-    statusClass = totalFailure ? 'bad' : (failed>0 ? '' : 'good');  // green all-ok, neutral partial, red total fail
+    statusClass = totalFailure || failed>0 ? 'bad' : 'good';
   }
   const status=document.querySelector('#status'); status.textContent=label; status.className='status '+statusClass;
   const meta=document.querySelector('#run-meta');
@@ -1887,16 +1910,19 @@ async function refresh(){
   const progressWrap=document.querySelector('#progress-wrap');
   const progressBar=document.querySelector('#progress-bar');
   const progressLabel=document.querySelector('#progress-label');
-  const showProgress=(data.running || data.phase==='completed' || data.phase==='failed') && progress.total>0;
+  const errored=data.phase==='failed' || progress.failed>0 || data.repos_failed>0 || (data.returncode!=null && data.returncode!==0);
+  const showProgress=data.running || data.phase==='completed' || errored;
+  progressBar.style.backgroundColor=errored ? 'var(--bad)' : 'var(--ok)';
   progressWrap.classList.toggle('hidden', !showProgress);
   progressLabel.classList.toggle('hidden', !showProgress);
   if (showProgress) {
-    progressBar.style.width=(progress.percent||0)+'%';
+    progressBar.style.width=(!data.running && errored ? 100 : Math.max(data.running ? 2 : 0, progress.percent||0))+'%';
     const current=progress.current ? ' · last finished: '+progress.current : '';
     const classes=progress.error_classes && Object.keys(progress.error_classes).length
       ? ' · errors: '+Object.entries(progress.error_classes).map(([k,v])=>k+'='+v).join(', ')
       : '';
-    progressLabel.textContent=(progress.done||0)+' / '+progress.total+' repositories'+current+classes;
+    progressLabel.textContent=progress.total ? (progress.done||0)+' / '+progress.total+' repositories'+current+classes
+      : (errored ? 'Analysis stopped. See the error below.' : 'Preparing analysis…');
   }
   const activity=document.querySelector('#activity');
   activity.classList.toggle('hidden', !data.running);
@@ -1908,7 +1934,8 @@ async function refresh(){
       ...steps.map(s=>(steps.length>1 ? s.project+' · ' : '')+s.text)].join('\\n');
   }
   const logBox=document.querySelector('#log');
-  const logText=(data.log||[]).join('\\n') || 'No analysis has started.';
+  const visibleLog=(data.log||[]).filter(line=>!line.startsWith('{"run_dir":') && !line.startsWith('JOB_DIR='));
+  const logText=visibleLog.join('\\n') || 'No analysis has started.';
   if (logBox.textContent!==logText) {
     const follow=logBox.scrollHeight-logBox.scrollTop-logBox.clientHeight<40;  // stay put when the reader scrolled up
     logBox.textContent=logText;
@@ -2015,7 +2042,9 @@ setInterval(refresh,1200); refresh();
         "__HG_FIELDS__", HG_FIELDS_HTML.replace("__HG_REPOS_DIR__", html.escape(hg_repos_dir()))).replace(
         "__HG_SCRIPT__", HG_SCRIPT).replace("__CSRF_TOKEN__", CSRF_TOKEN).replace(
         "__DOCKER_NOTICE__", docker_notice
-    )
+    ).replace("__WORKERS__", str(config.WORKERS)).replace(
+        "__WORKERS_CONFIGURED__", json.dumps(bool(config.get("EXTRACT_WORKERS")))
+    ).replace("__ANALYSIS_FIELDS__", analysis_fields(settings or openai_loc.Settings.load()))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2225,7 +2254,7 @@ class Handler(BaseHTTPRequestHandler):
                 json.dumps({"rows": rows[:501], "truncated": len(rows) > 501}),
             )
             return
-        self.respond(HTTPStatus.OK, "text/html", page())
+        self.respond(HTTPStatus.OK, "text/html", page(self.server.settings))
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
@@ -2293,7 +2322,7 @@ class Handler(BaseHTTPRequestHandler):
                 conn = svn_metrics.SvnConn(
                     user=fields.get("svn_user", [""])[0].strip(),
                     password=fields.get("svn_password", [""])[0],
-                    trust_cert=os.environ.get("SVN_TRUST_SERVER_CERT", "") == "1",
+                    trust_cert=config.get("SVN_TRUST_SERVER_CERT") == "1",
                 )
                 svn_metrics.connect(conn, base)
                 items = [{"id": f"{base}/{d}", "name": d} for d in svn_metrics.list_children(conn, base)]
@@ -2342,7 +2371,7 @@ class Handler(BaseHTTPRequestHandler):
         selected_repos = extract_selected_repos(fields)
         manual_repos = parse_repo_selectors(fields.get("manual_repos", [""])[0])
         selected_repos = merge_repo_selectors(selected_repos, manual_repos)
-        workers = fields.get("workers", ["4"])[0].strip()
+        workers = fields.get("workers", [str(config.WORKERS)])[0].strip()
         resume_run_dir = fields.get("resume_run_dir", [""])[0].strip()
         try:
             workers_number = int(workers)
@@ -2372,10 +2401,20 @@ class Handler(BaseHTTPRequestHandler):
         if resume_run_dir:
             command.extend(["--resume", resume_run_dir])
 
-        # Passwords travel to the child via the
-        # environment only — never argv — so they stay out of logs and archives.
-        # The page never asks for the lines changed in each commit: that is one slow request per commit.
-        env_overrides: dict[str, str] = {"EXTRACT_COMMIT_DETAIL_LIMIT": "0"}
+        settings = self.server.settings
+        # Pin the mode the user saw, even if the file is edited mid-session.
+        env_overrides = {"LLM_MODE": settings.mode, "OPENAI_MODEL": settings.model}
+        try:
+            api_key = settings.select_key(
+                fields.get("use_openai", [""])[0] == "1",
+                fields.get("openai_api_key", [""])[0].strip(),
+            )
+        except ValueError as exc:
+            self.respond(HTTPStatus.BAD_REQUEST, "text/plain", str(exc))
+            return
+        if api_key:
+            command.append("--openai")
+            env_overrides["OPENAI_API_KEY"] = api_key
 
         if mode == "svn":
             sv_base = fields.get("svn_url", [""])[0].strip()
@@ -2488,8 +2527,12 @@ class LocalHTTPServer(ThreadingHTTPServer):
 
     allow_reuse_address = True
 
+    def __init__(self, server_address, handler, *, settings: openai_loc.Settings | None = None) -> None:
+        self.settings = settings or openai_loc.Settings.load()
+        super().__init__(server_address, handler)
 
-def serve(host: str = "127.0.0.1", port: int = 8766) -> None:
+
+def serve(host: str = "127.0.0.1", port: int = 8766, settings: openai_loc.Settings | None = None) -> None:
     """Host the local UI and open it in the default browser."""
     docker_mode = is_docker_mode()
     allowed_hosts = {"127.0.0.1", "localhost", "::1"}
@@ -2499,7 +2542,7 @@ def serve(host: str = "127.0.0.1", port: int = 8766) -> None:
         raise ValueError("The UI may only bind to localhost for credential safety.")
     load_persisted_state()
     log_ui_startup()
-    server = LocalHTTPServer((host, port), Handler)
+    server = LocalHTTPServer((host, port), Handler, settings=settings)
     if host == "0.0.0.0":
         url = f"http://localhost:{port}"
     else:

@@ -21,6 +21,11 @@ if not exist ".venv\Scripts\python.exe" (
   ".venv\Scripts\python.exe" -m pip install -q -r requirements.txt || (echo pip install failed. & rmdir /s /q .venv & pause & exit /b 1)
 )
 
+".venv\Scripts\python.exe" -c "import tree_sitter" 2>nul
+if errorlevel 1 (
+  ".venv\Scripts\python.exe" -m pip install -q -r requirements.txt || (echo pip install failed. & pause & exit /b 1)
+)
+
 rem scc (line counts): use the one on PATH, else download it once into .tools
 where scc >nul 2>nul
 if errorlevel 1 call :getscc || exit /b 1
@@ -48,7 +53,7 @@ call :findcm
 where cm >nul 2>nul
 if errorlevel 1 call :getcm
 
-echo starting UI on http://127.0.0.1:8766  (close this window to stop)
+echo starting UI  (close this window to stop)
 set PYTHONUNBUFFERED=1
 ".venv\Scripts\python.exe" game_profiler.py --ui %*
 pause

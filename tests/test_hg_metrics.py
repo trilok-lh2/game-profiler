@@ -23,7 +23,7 @@ import game_metrics
 import game_profiler as gp
 import game_sources
 import hg_metrics as hgm
-from test_p4_metrics import (DOTWEEN, ENEMY_V1, ENEMY_V2, ENEMY_V3, EXPECTED_ROW, EXPECTED_UNITY_RULES,
+from tests.test_p4_metrics import (DOTWEEN, ENEMY_V1, ENEMY_V2, ENEMY_V3, EXPECTED_ROW, EXPECTED_UNITY_RULES,
                              EXPECTED_UNREAL_RULES, GENERATED, GRIDMAP, MARKER, MINIJSON, NEW_FEATURE, PLAYER_V1,
                              PLAYER_V2, SCENE, UNREAL_BINARIES, UNREAL_FILES, result, snapshot)
 from progress import Steps
@@ -139,14 +139,15 @@ def commit_after_pin(repo: Path) -> str:
 
 
 # Known answers at the pin: files of default's head r9 = the Perforce test's Main at change 9, plus .hgtags and SPECIAL
-# (scc counts neither), so the same lines of code: handwritten 28, generated 5, third party 15. Commits r0..r9 (r10 is
+# (.hgtags is skipped; the additional documentation file contributes one Data LOC).
+# Handwritten 28, data 8, generated 5, third party 15. Commits r0..r9 (r10 is
 # secret); people Alice, Bob (two emails, one person) and dana (email only); buildbot is a build account; the newest
 # commit is r6 (2023-07-01).
 EXPECTED_UNITY_ROW = {
     "vcs": "mercurial", "repo": "unity-game",
-    "total_loc": "48", "handwritten_loc": "28", "generated_loc": "5", "third_party_loc": "15",
+    "total_loc": "56", "handwritten_loc": "28", "data_loc": "8", "generated_loc": "5", "third_party_loc": "15",
     "commit_count": "10", "contributor_count": "3", "development_period": "2023-01-10 to 2023-07-01",
-    "vibe_coded": "No", "warnings": "1 secret commits are left out: they are private and were never shared", "error": "",
+    "vibe_coded": "No", "error": "",
 }
 
 
@@ -167,20 +168,20 @@ def build_unreal_repo(repo: Path) -> None:
 
 EXPECTED_UNREAL_ROW = {
     "vcs": "mercurial", "repo": "shooter",
-    "total_loc": "43", "handwritten_loc": "28", "generated_loc": "3", "third_party_loc": "12",
+    "total_loc": "45", "handwritten_loc": "28", "data_loc": "2", "generated_loc": "3", "third_party_loc": "12",
     "commit_count": "3", "contributor_count": "2", "development_period": "2023-01-10 to 2023-01-12",
-    "vibe_coded": "No", "warnings": "", "error": "",
+    "vibe_coded": "No", "error": "",
 }
 
 
 def run_cli(out: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
-    env = {**os.environ, "EXTRACT_COMMIT_DETAIL_LIMIT": str(ALL_COMMITS), **(env or {})}
+    env = {**os.environ, "LLM_MODE": "disabled", "OPENAI_API_KEY": "", "EXTRACT_COMMIT_DETAIL_LIMIT": str(ALL_COMMITS), **(env or {})}
     return subprocess.run([sys.executable, str(Path(gp.__file__)), "--output-dir", str(out), *args],
                           capture_output=True, text=True, env=env, timeout=600)
 
 
 def start_cli(out: Path, *args: str) -> subprocess.Popen:
-    env = {**os.environ, "EXTRACT_COMMIT_DETAIL_LIMIT": str(ALL_COMMITS)}
+    env = {**os.environ, "LLM_MODE": "disabled", "OPENAI_API_KEY": "", "EXTRACT_COMMIT_DETAIL_LIMIT": str(ALL_COMMITS)}
     return subprocess.Popen([sys.executable, str(Path(gp.__file__)), "--output-dir", str(out), *args],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
 
@@ -330,6 +331,8 @@ class UnityEndToEndTests(unittest.TestCase):
         run, rows = result(self.out)
         self.assertEqual({k: rows[0][k] for k in EXPECTED_UNITY_ROW}, EXPECTED_UNITY_ROW)
         self.assertEqual(list(rows[0]), gp.SUMMARY_FIELDS)
+        self.assertIn("1 secret commits are left out", rows[0]["warnings"])
+        self.assertIn("LOC coverage:", rows[0]["warnings"])
         self.assertEqual(json.loads((run / "manifest.json").read_text())["vcs"], "mercurial")
         history = json.loads((self.project(run) / "game_history.json").read_text(encoding="utf-8"))
         self.assertEqual((history["measured_branch"], history["measured_revision"], history["merge_commits"]),
@@ -343,8 +346,10 @@ class UnityEndToEndTests(unittest.TestCase):
 
     def test_same_lines_as_perforce_for_the_same_files(self) -> None:
         _, rows = result(self.out)
-        keys = ("total_loc", "handwritten_loc", "generated_loc", "third_party_loc", "vibe_coded")
+        keys = ("handwritten_loc", "generated_loc", "third_party_loc", "vibe_coded")
         self.assertEqual({k: rows[0][k] for k in keys}, {k: EXPECTED_ROW[k] for k in keys})
+        self.assertEqual(int(rows[0]["data_loc"]), int(EXPECTED_ROW["data_loc"]) + 1)
+        self.assertEqual(int(rows[0]["total_loc"]), int(EXPECTED_ROW["total_loc"]) + 1)
 
     def test_source_record(self) -> None:
         run, _ = result(self.out)
@@ -393,11 +398,12 @@ class UnityEndToEndTests(unittest.TestCase):
         row = rows[0]
         self.assertEqual({k: row[k] for k in EXPECTED_UNITY_ROW if k != "warnings"},
                          {k: v for k, v in EXPECTED_UNITY_ROW.items() if k != "warnings"})
-        self.assertEqual(row["warnings"],
+        self.assertIn("LOC coverage:", row["warnings"])
+        self.assertIn(
                          "1 secret commits are left out: they are private and were never shared; the line counts of 10 "
                          "of 10 commits are missing (they ran out of time; HG_DETAIL_TIMEOUT, 1e-06s), so the AI evidence "
                          "from commit sizes is incomplete; LoC, the commit count, contributors and the development period "
-                         "are complete")
+                         "are complete", row["warnings"])
         self.assertEqual(snapshot(self.repo), self.before)
 
     def test_refused_arguments(self) -> None:
@@ -424,7 +430,7 @@ class DefaultRunTests(unittest.TestCase):
             self.assertEqual(re.findall(r"step (\d)/6 ([^:\n]+): finished", log), [
                 ("1", "Connecting and reading the commit log"), ("2", "Saving commit messages and finding merges"),
                 ("3", "Listing the project's files"), ("4", "Exporting the files from the repository"),
-                ("5", "Counting and sorting the lines of code"), ("6", "Checking who wrote the code, and signs of AI")])
+                ("5", "Counting and sorting lines locally"), ("6", "Checking who wrote the code, and signs of AI")])
             records = {r["sha"]: r for r in map(json.loads, next((run / "projects").iterdir()).joinpath(
                 "commits.jsonl").read_text(encoding="utf-8").splitlines())}
             self.assertEqual(sorted(map(int, records)), list(range(10)))
