@@ -274,12 +274,136 @@ class TestBuckets(TreeCase):
         self.assertEqual(made, {"Game/Intermediate/Build/x.cpp", "Game/Source/Game/Hero.generated.h"})
         self.assertEqual(got["Game/Plugins/Own/Source/o.cpp"][0], gm.HANDWRITTEN)
 
+    def test_unreal_installed_plugin_by_another_maker(self) -> None:
+        """An installed plugin is another maker's when its CreatedBy is not the project's CompanyName; without either
+        name it stays handwritten and is listed for review."""
+        self.put("Game/Game.uproject", json.dumps({"EngineAssociation": "5.3"}))
+        self.put("Game/Config/DefaultGame.ini",
+                 "[/Script/EngineSettings.GeneralProjectSettings]\nProjectID=1\nCompanyName=Our Studio\n")
+        plugins = {
+            "Bought": {"Installed": True, "CreatedBy": "Other Company"},
+            "Ours": {"Installed": True, "CreatedBy": "our  studio"},
+            "NoMaker": {"Installed": True},
+            "NotInstalled": {"CreatedBy": "Other Company"},
+            "Unset": {"Installed": False, "CreatedBy": "Other Company"},
+        }
+        for name, spec in plugins.items():
+            self.put(f"Game/Plugins/{name}/{name}.uplugin", json.dumps(spec))
+            self.put(f"Game/Plugins/{name}/Source/x.cpp", "int a;\n")
+        self.put("Two/Two.uproject", json.dumps({"EngineAssociation": "5.3"}))  # no DefaultGame.ini
+        self.put("Two/Plugins/Tool/Tool.uplugin", json.dumps({"Installed": True, "CreatedBy": "Other Company"}))
+        self.put("Two/Plugins/Tool/Source/x.cpp", "int a;\n")
+        tree, got = self.run_it()
+        self.assertEqual(got["Game/Plugins/Bought/Source/x.cpp"],
+                         (gm.THIRD_PARTY, "installed plugin by another maker"))
+        review = {f.path: f.review for f in tree.files}
+        for name in ("Ours", "NoMaker", "NotInstalled", "Unset"):
+            self.assertEqual(got[f"Game/Plugins/{name}/Source/x.cpp"][0], gm.HANDWRITTEN, name)
+        self.assertEqual(review["Game/Plugins/NoMaker/Source/x.cpp"], "installed plugin, maker or company unknown")
+        self.assertEqual(got["Two/Plugins/Tool/Source/x.cpp"][0], gm.HANDWRITTEN)
+        self.assertEqual(review["Two/Plugins/Tool/Source/x.cpp"], "installed plugin, maker or company unknown")
+        self.assertEqual(review["Game/Plugins/Ours/Source/x.cpp"], "plugins")  # as before
+        self.assertEqual(gm.report(tree)["review_folders"]["installed plugin, maker or company unknown"], 2)
+
+    def test_installed_plugin_company_names_ignore_punctuation_and_legal_endings(self) -> None:
+        self.put("Game/Game.uproject", json.dumps({"EngineAssociation": "5.3"}))
+        self.put("Game/Config/DefaultGame.ini",
+                 "[/Script/EngineSettings.GeneralProjectSettings]\nCompanyName=Bhuvan Games Pvt Ltd\n")
+        makers = {"A": "Bhuvan Games", "B": "Bhuvan Games, Inc.", "C": "BHUVAN GAMES (Pvt.) Limited",
+                  "D": "Bhuvan-Games LLC", "E": "Bhuvan Games GmbH & Co", "F": "Bhuvan Studios Ltd", "G": "Games Ltd"}
+        for name, maker in makers.items():
+            self.put(f"Game/Plugins/{name}/{name}.uplugin", json.dumps({"Installed": True, "CreatedBy": maker}))
+            self.put(f"Game/Plugins/{name}/Source/x.cpp", "int a;\n")
+        _, got = self.run_it()
+        buckets = {name: got[f"Game/Plugins/{name}/Source/x.cpp"][0] for name in makers}
+        self.assertEqual(buckets, {"A": gm.HANDWRITTEN, "B": gm.HANDWRITTEN, "C": gm.HANDWRITTEN, "D": gm.HANDWRITTEN,
+                                   "E": gm.HANDWRITTEN, "F": gm.THIRD_PARTY, "G": gm.THIRD_PARTY})
+
+    def test_unreal_marketplace_plugin_named_in_the_uproject(self) -> None:
+        """The .uproject's plugin list can hold the MarketplaceURL that the plugin's own .uplugin lacks."""
+        self.put("Game/Game.uproject", json.dumps({"EngineAssociation": "5.3", "Plugins": [
+            {"Name": "ShopTools", "Enabled": True, "MarketplaceURL": "com.epicgames.launcher://ue/marketplace/product/1"},
+            {"Name": "OwnTools", "Enabled": True},
+            {"Name": "Empty", "Enabled": True, "MarketplaceURL": ""},
+        ]}, indent="\t"))
+        for name in ("ShopTools", "OwnTools", "Empty"):
+            self.put(f"Game/Plugins/{name}/{name}.uplugin", json.dumps({"CreatedBy": "Someone"}))
+            self.put(f"Game/Plugins/{name}/Source/{name}/x.cpp", "int a;\n")
+        self.put("Other/ShopTools/ShopTools.uplugin", json.dumps({"CreatedBy": "Someone"}))  # not inside the project
+        self.put("Other/ShopTools/x.cpp", "int a;\n")
+        _, got = self.run_it()
+        self.assertEqual(got["Game/Plugins/ShopTools/Source/ShopTools/x.cpp"],
+                         (gm.THIRD_PARTY, "marketplace plugin in the .uproject"))
+        for path in ("Game/Plugins/OwnTools/Source/OwnTools/x.cpp", "Game/Plugins/Empty/Source/Empty/x.cpp",
+                     "Other/ShopTools/x.cpp"):
+            self.assertEqual(got[path][0], gm.HANDWRITTEN, path)
+
     def test_asset_store_meta(self) -> None:
         self.unity()
         self.put("Assets/Pack/a.cs")
         self.put("Assets/Pack/a.cs.meta", "guid: 1\nAssetOrigin:\n  serializedVersion: 1\n  productId: 12\n")
         _, got = self.run_it()
         self.assertEqual(got["Assets/Pack/a.cs"], (gm.THIRD_PARTY, "Unity Asset Store origin"))
+
+    def test_asset_store_folders(self) -> None:
+        """A folder named for the Asset Store holds bought assets; the team's own code in it is still given back."""
+        self.unity()
+        own = "namespace Studio.Game {\n  class P {\n    int x;\n    int y;\n  }\n}\n"
+        self.put("Assets/Scripts/Player.cs", own * 3)
+        for folder in ("Asset_Store", "AssetStore", "asset store", "ASSET-STORE"):
+            self.put(f"Assets/{folder}/Pack/a.cs")
+        for folder in ("MyAssetStore", "Asset_Store_Backup", "Asset_Stores"):  # not the whole folder name
+            self.put(f"Assets/{folder}/b.cs")
+        self.put("Assets/Asset_Store/Ours/Team.cs", own)  # the team's namespace
+        self.put("LICENSE", "Copyright (c) 2024 Bhuvan Games\nAll rights reserved.\n")
+        # the team's line; another parent folder, because a Windows disk would merge "asset store" and "Asset Store"
+        self.put("Plugins/Asset Store/Signed/s.cs", "// Copyright (c) 2024 Bhuvan Games\n" + CS)
+        _, got = self.run_it()
+        for folder in ("Asset_Store", "AssetStore", "asset store", "ASSET-STORE"):
+            self.assertEqual(got[f"Assets/{folder}/Pack/a.cs"], (gm.THIRD_PARTY, "Asset Store folder"), folder)
+        for folder in ("MyAssetStore", "Asset_Store_Backup", "Asset_Stores"):
+            self.assertEqual(got[f"Assets/{folder}/b.cs"][0], gm.HANDWRITTEN, folder)
+        self.assertEqual(got["Assets/Asset_Store/Ours/Team.cs"], (gm.HANDWRITTEN, "own namespace in a library folder"))
+        self.assertEqual(got["Plugins/Asset Store/Signed/s.cs"], (gm.HANDWRITTEN, "the team's copyright line"))
+
+    def test_mono_runtime_in_a_built_unity_game(self) -> None:
+        aspx = '<%@ Page Language="C#" %>\n<html>\n<body>\n<% int a = 1; %>\n</body>\n</html>\n'
+        self.put("Build/MyGame_Data/Mono/etc/mono/2.0/DefaultWsdlHelpGenerator.aspx", aspx)
+        self.put("Finished Prototype/VRMap_Data/Mono/etc/mono/4.0/x.cs")
+        self.put("Assets/Mono/Own.cs")  # no built game around it
+        self.put("Assets/Data/Mono/Own.cs")  # "Data" is not "<name>_Data"
+        self.put("Build/MyGame_Data/Scripts/Own.cs")  # not under Mono
+        self.put("Build/MyGame_Data/Monolith/Own.cs")  # the whole folder name only
+        _, got = self.run_it()
+        rule = (gm.THIRD_PARTY, "Unity's Mono runtime in a built game")
+        self.assertEqual(got["Build/MyGame_Data/Mono/etc/mono/2.0/DefaultWsdlHelpGenerator.aspx"], rule)
+        self.assertEqual(got["Finished Prototype/VRMap_Data/Mono/etc/mono/4.0/x.cs"], rule)
+        for path in ("Assets/Mono/Own.cs", "Assets/Data/Mono/Own.cs", "Build/MyGame_Data/Scripts/Own.cs",
+                     "Build/MyGame_Data/Monolith/Own.cs"):
+            self.assertEqual(got[path][0], gm.HANDWRITTEN, path)
+
+    def test_procore_folder(self) -> None:
+        self.unity()
+        self.put("Assets/ProCore/QuickBrush/Editor/qb_Point.cs")
+        self.put("Assets/Tools/ProCore/ProGroups/groups_AboutWindow.cs")
+        self.put("Assets/Scripts/ProCoreLoader.cs")  # a file, not the folder
+        _, got = self.run_it()
+        self.assertEqual(got["Assets/ProCore/QuickBrush/Editor/qb_Point.cs"], (gm.THIRD_PARTY, "known package folder"))
+        self.assertEqual(got["Assets/Tools/ProCore/ProGroups/groups_AboutWindow.cs"][0], gm.THIRD_PARTY)
+        self.assertEqual(got["Assets/Scripts/ProCoreLoader.cs"][0], gm.HANDWRITTEN)
+
+    def test_asset_store_licence_type_in_meta(self) -> None:
+        """Older editors write the store licence type instead of AssetOrigin; Free and Pro say nothing."""
+        self.unity()
+        meta = "fileFormatVersion: 2\nguid: 1\nMonoImporter:\n  licenseType: {}\n  serializedVersion: 2\n"
+        for kind in ("Store", "Free", "Pro"):
+            self.put(f"Assets/{kind}/a.cs")
+            self.put(f"Assets/{kind}/a.cs.meta", meta.format(kind))
+        self.put("Assets/Note/a.cs", "// licenseType: Store\n" + CS)  # in the code, not the .meta
+        _, got = self.run_it()
+        self.assertEqual(got["Assets/Store/a.cs"], (gm.THIRD_PARTY, "Unity Asset Store origin"))
+        for path in ("Assets/Free/a.cs", "Assets/Pro/a.cs", "Assets/Note/a.cs"):
+            self.assertEqual(got[path][0], gm.HANDWRITTEN, path)
 
     def test_project_licence_does_not_make_the_project_third_party(self) -> None:
         self.unity()
@@ -301,6 +425,22 @@ class TestBuckets(TreeCase):
             "e.js": gm.GENERATED,
         })
 
+    def test_more_generator_headers_only_in_comments(self) -> None:
+        self.put("grpc.cpp", "// Generated by the gRPC C++ plugin.\n// If you make any local change, they will be lost.\n"
+                             "int a;\n")
+        self.put("haxe.js", "// Generated by Haxe 4.3.4\nvar a = 1;\n")
+        self.put("haxe.py", "# Generated by Haxe 4.3.4\na = 1\n")
+        self.put("ids.h", "/* GENERATED AUTOMATICALLY FROM game_ids.def */\nint a;\n")
+        self.put("code.cs", 'class A { string s = "Generated by Haxe"; string t = "Generated by the gRPC"; }\n')
+        self.put("prose.cs", "// This table is generated automatically from the level list by the designers\n" + CS)
+        self.put("late.cpp", "int a;\n" * 20 + "// Generated by Haxe 4.3.4\n")  # not at the top
+        _, got = self.run_it()
+        self.assertEqual({p: b for p, (b, _) in got.items()}, {
+            "grpc.cpp": gm.GENERATED, "haxe.js": gm.GENERATED, "haxe.py": gm.GENERATED, "ids.h": gm.GENERATED,
+            "code.cs": gm.HANDWRITTEN, "prose.cs": gm.HANDWRITTEN, "late.cpp": gm.HANDWRITTEN,
+        })
+        self.assertEqual(got["haxe.js"][1], "generated header")
+
     def test_shaders_utf16_ignored_and_data_files(self) -> None:
         self.put("s.shader", "float a;\n// note\nfloat b;\n")
         self.put("f.usf", "float a;\n")
@@ -314,6 +454,17 @@ class TestBuckets(TreeCase):
         self.assertEqual(loc, {"s.shader": 2, "f.usf": 1, "wide.cpp": 3, "hidden.cs": 4})
         self.assertEqual((tree.data_loc, tree.utf16_files), (3, 1))
         self.assertEqual(before, sorted(p.name for p in self.tree.rglob("*")), "the measured folder was changed")
+
+    def test_t4_templates_always_count_as_csharp(self) -> None:
+        """scc gives .tt files to more than one language, and which one it picks changes between runs."""
+        tt = ('<#@ template language="C#" #>\n<#@ output extension=".cs" #>\n// a comment\n'
+              "<# for (int i = 0; i < 3; i++) { #>\nclass A<#= i #> {}\n<# } #>\n")
+        self.put("Tools/Gen.tt", tt)
+        self.put("Tools/Same.cs", tt)  # the same text, counted with C#'s rules
+        for _ in range(5):
+            tree, _ = self.run_it()
+            found = {f.path: (f.language, f.loc) for f in tree.files}
+            self.assertEqual(found["Tools/Gen.tt"], ("C#", found["Tools/Same.cs"][1]))
 
     def test_unversioned_files_and_externals(self) -> None:
         self.put("own.cs")
@@ -347,12 +498,132 @@ class TestHistorySummary(unittest.TestCase):
         self.assertEqual(out["commits_without_author"], 1)
         self.assertEqual(out["development_period"], "2019-12-31 to 2022-02-02")
 
+    def test_rows_out_of_the_period_still_count_as_commits(self) -> None:
+        rows = [{"user": "Ann", "date": "2015-01-06T21:18:00+00:00"}, {"user": "Ann", "date": "2026-12-19T16:02:00+00:00"},
+                {"user": "convert-repo", "date": "2026-12-26T08:22:50+00:00", "in_period": False}]
+        out = gm.history_summary(rows, lambda n, e: n == "convert-repo")
+        self.assertEqual((out["total_commits"], out["contributor_count"]), (3, 1))
+        self.assertEqual((out["development_period"], out["span_days"]), ("2015-01-06 to 2026-12-19", 4364))
+
     def test_people_are_not_taken_for_machines(self) -> None:
         for name in ("lucia", "cisco", "marcin", "svcoboda", "buildsworth", "horden"):
             self.assertIsNone(gm.BUILD_ACCOUNT.search(name), name)
 
     def test_empty_history(self) -> None:
         self.assertEqual(gm.history_summary([], lambda n, e: False)["development_period"], "")
+
+
+class TestPeopleByEmail(unittest.TestCase):
+    """Names that share an email address are one person; shared and made-up addresses join nobody."""
+
+    @staticmethod
+    def summary(*pairs: tuple[str, str]) -> dict:
+        return gm.history_summary([{"user": n, "email": e, "date": "2024-01-01T00:00:00+00:00"} for n, e in pairs],
+                                  lambda n, e: False)
+
+    def test_one_email_is_one_person_ignoring_capitals(self) -> None:
+        out = self.summary(("Gavin Clayton", "gav@studio.example"), ("Interkarma", "GAV@Studio.Example"),
+                           ("Interkarma", "gav@studio.example"), ("Andy", "andy@studio.example"))
+        self.assertEqual(out["contributor_count"], 2)
+        self.assertEqual(out["contributors"][0], {"name": "Interkarma", "commits": 3, "automated": False,
+                                                  "other_names": ["Gavin Clayton"]})
+        self.assertEqual(out["warnings"], [])
+
+    def test_joins_carry_over_through_a_second_address(self) -> None:
+        out = self.summary(("talljosh", "josh@bartletts.example"), ("Josh Bartlett", "josh@bartletts.example"),
+                           ("Josh Bartlett", "jb@work.example"), ("J. D. Bartlett", "jb@work.example"))
+        self.assertEqual(out["contributor_count"], 1)
+
+    def test_shared_and_made_up_addresses_join_nobody(self) -> None:
+        for email in ("", "   ", "noreply@github.com", "no-reply@studio.example", "donotreply@studio.example",
+                      "123-bob@users.noreply.gitlab.com", "bob@noreply.github.com", "bob@users.noreply.github.co",
+                      "123+bob@users.noreply.github.com.studio.example", "+bob@users.noreply.github.com",
+                      "123+@users.noreply.github.com", "bob_smith@users.noreply.github.com",
+                      "41898282+github-actions[bot]@users.noreply.github.com", "7+jenkins@users.noreply.github.com",
+                      "bob@localhost", "root@build-pc.localdomain",
+                      "josh@strider", "you@example.com", "user@example.org", "build@studio.example",
+                      "jenkins@studio.example", "ci@studio.example", "svc-import@studio.example", "team@studio.example",
+                      "dev@studio.example", "unconfigured@null.spigotmc.org", "bob@pc.(none)", "nobody",
+                      "info@studio.example"):
+            with self.subTest(email=email):
+                self.assertEqual(gm.joinable_email(email), "")
+                self.assertEqual(self.summary(("Ann", email), ("Ben", email))["contributor_count"], 2)
+
+    def test_real_addresses_can_join(self) -> None:
+        for email in ("rdaneel53@gmail.com", "Peter.Karlsson84@hotmail.example",
+                      "avatar.heljara+bitbucket@gmail.com", "cisco@studio.example"):
+            with self.subTest(email=email):
+                self.assertEqual(gm.joinable_email(email), email.casefold())
+
+    def test_github_per_user_addresses_join(self) -> None:
+        # GitHub gives each account its own noreply address, in an old and a new form: one address, one person.
+        for email in ("relinu@users.noreply.github.com", "29184+relinu@users.noreply.github.com",
+                      "60984430+DIY-Blub@users.noreply.github.com"):
+            with self.subTest(email=email):
+                self.assertEqual(gm.joinable_email(email), email.casefold())
+                self.assertEqual(self.summary(("Chris", email), ("relinu", email))["contributor_count"], 1)
+        # Only the identical address joins: the two forms of one login are not compared.
+        self.assertEqual(self.summary(("relinu", "relinu@users.noreply.github.com"),
+                                      ("Chris", "29184+relinu@users.noreply.github.com"))["contributor_count"], 2)
+        # More than 3 names on one GitHub address is still taken for a shared one.
+        names = ["a", "b", "c", "d"]
+        out = self.summary(*[(n, "5+team-account@users.noreply.github.com") for n in names])
+        self.assertEqual(out["contributor_count"], 4)
+        self.assertEqual(len(out["warnings"]), 1)
+
+    def test_an_address_of_more_than_three_names_joins_nobody(self) -> None:
+        names = ["Joshua (MordenTral) Statzer", "J", "mordentral", "morden"]
+        out = self.summary(*[(n, "morden@noxhub.example") for n in names])
+        self.assertEqual(out["contributor_count"], 4)
+        self.assertEqual(out["warnings"], [
+            '4 names use one email address ("J", "Joshua (MordenTral) Statzer", "morden", "mordentral"): more than 3, '
+            "so it is taken for a shared address and they are counted as different people"])
+        self.assertEqual(self.summary(*[(n, "morden@noxhub.example") for n in names[:3]])["contributor_count"], 1)
+
+    def test_no_address_is_written_out(self) -> None:
+        names = ["Joshua (MordenTral) Statzer", "J", "mordentral", "morden"]
+        rows = [{"user": n, "email": "morden@noxhub.example", "date": ""} for n in names]
+        rows += [{"user": "ann@studio.example", "email": "ann@studio.example", "date": ""},  # an account named by address
+                 {"user": "ann@home.example", "email": "", "date": ""},
+                 {"user": "Bob <bob@studio.example>", "email": "", "date": ""},  # an author string that did not parse
+                 {"user": "build@studio.example", "email": "", "date": ""}]
+        out = gm.history_summary(rows, lambda n, e: False)
+        self.assertEqual(out["contributor_count"], 7)  # the addresses still tell people apart
+        self.assertNotIn("@", json.dumps(out))
+        self.assertEqual(sorted(p["name"] for p in out["contributors"] + out["automated"]),
+                         ["Bob <bob>", "J", "Joshua (MordenTral) Statzer", "ann", "ann", "build", "morden", "mordentral"])
+
+    def test_hide_email(self) -> None:
+        self.assertEqual(gm.hide_email("alice@x.io"), "alice")
+        self.assertEqual(gm.hide_email("Bob <bob@studio.example>"), "Bob <bob>")
+        self.assertEqual(gm.hide_email("thanks bob@studio.example."), "thanks bob.")
+        self.assertEqual(gm.hide_email("29184+relinu@users.noreply.github.com"), "29184+relinu")
+        self.assertEqual(gm.hide_email("STUDIO\\bob"), "STUDIO\\bob")
+        self.assertEqual(gm.hide_email("J. D. Bartlett"), "J. D. Bartlett")
+        # Only a real address is hidden: the part after the @ must hold a dot.
+        for name in ("chatouille@work", "Chatouille@home", "Smashery@smashery-pc", "bob@x.", "me@ home.example"):
+            with self.subTest(name=name):
+                self.assertEqual(gm.hide_email(name), name)
+
+    def test_names_that_only_look_like_addresses_are_kept(self) -> None:
+        out = gm.history_summary([{"user": "chatouille@work", "email": "chat@home.example", "date": ""},
+                                  {"user": "Chatouille@home", "email": "chat@home.example", "date": ""}],
+                                 lambda n, e: False)
+        self.assertEqual(out["contributor_count"], 1)
+        person = out["contributors"][0]
+        self.assertEqual(sorted([person["name"], *person["other_names"]]), ["Chatouille@home", "chatouille@work"])
+        self.assertNotIn("chat@home.example", json.dumps(out))
+
+    def test_machines_are_not_joined_to_people(self) -> None:
+        out = gm.history_summary([{"user": "Ann", "email": "ann@studio.example", "date": ""},
+                                  {"user": "jenkins", "email": "ann@studio.example", "date": ""}], lambda n, e: False)
+        self.assertEqual((out["contributor_count"], out["automated_accounts"]), (1, 1))
+        self.assertNotIn("other_names", out["contributors"][0])
+
+    def test_rows_without_email_count_by_name(self) -> None:
+        out = gm.history_summary([{"user": "Ann", "date": ""}, {"user": "ann", "date": ""}, {"user": "Ben", "date": ""}],
+                                 lambda n, e: False)
+        self.assertEqual((out["contributor_count"], out["warnings"]), (2, []))
 
 
 if __name__ == "__main__":

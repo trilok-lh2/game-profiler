@@ -10,6 +10,7 @@ paths, manifests and file headers; no LLM is involved, and the same files always
 
 What this module does that a plain scc run does not:
   * shaders (.shader .hlsl .usf .ush .cginc .compute ...) are counted, scc skips them by default;
+  * T4 templates (.tt) always count as C#: scc gives the extension to more than one language, picked per run;
   * committed files are counted even when a .gitignore / .ignore / .sccignore would hide them;
   * UTF-16 source (common in Unreal and Visual Studio projects) is converted to a scratch UTF-8 copy first,
     because scc treats it as binary;
@@ -32,7 +33,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-RULES_VERSION = "game-1.7"
+RULES_VERSION = "game-1.8"
 
 THIRD_PARTY = "third_party"
 GENERATED = "generated"
@@ -43,7 +44,8 @@ VCS_DIRS = {".git", ".hg", ".svn", ".plastic", ".plastic4"}
 
 # Extensions scc does not know, counted with the rules of a language that shares their comment syntax.
 SHADER_EXTS = ("shader", "hlsl", "hlsli", "usf", "ush", "cginc", "compute", "fx", "fxh", "gdshader", "raytrace")
-COUNT_AS = ",".join(f"{ext}:C" for ext in SHADER_EXTS)
+# T4 templates (.tt), which write C#: scc gives the extension to more than one language and picks one per run.
+COUNT_AS = ",".join(f"{ext}:C" for ext in SHADER_EXTS) + ",tt:C#"
 SHADER_LANGUAGE = "Shader"
 
 # scc languages that are content, configuration or documentation rather than code.
@@ -70,6 +72,8 @@ THIRD_PARTY_DIRS = {
     "vendor", "vendors", "extern", "external", "externals", "node_modules", "packagecache", "site-packages",
     ".venv", "venv",
 }
+# Where teams keep what they bought in the Unity Asset Store; the whole folder name, any capitals.
+ASSET_STORE_DIRS = {"asset_store", "assetstore", "asset store", "asset-store"}
 # General libraries any project can contain. Left out because games use the words themselves: boost, bootstrap, harmony.
 GENERAL_LIBRARY_DIRS = {
     # C and C++
@@ -181,7 +185,7 @@ KNOWN_PACKAGE_DIRS = {
     "corgiengine", "topdownengine", "infiniterunnerengine", "behaviordesigner", "emerald ai", "nodecanvas",
     "flowcanvas", "paradoxnotion", "xnode", "naninovel", "articy", "ingamedebugconsole", "srdebugger", "stompyrobot",
     "tayx", "lunarconsole", "loxodon", "xlua", "tolua", "sluaunity", "hybridclr", "ilruntime", "opencvforunity",
-    "probuilder", "progrids", "polybrush",
+    "probuilder", "progrids", "polybrush", "procore",
     # Unity: visuals, terrain and animation
     "microsplat", "megasplat", "crestocean", "stylizedwater2", "stylized water 2", "cozy weather", "weathermaker",
     "weather maker", "enviro3", "curvysplines", "dreamteck", "bansheegz", "easyroads3d", "meshbaker", "gpuinstancer",
@@ -245,14 +249,18 @@ _PROVIDER_COPYRIGHT = re.compile(
     r"|Glenn Randers-Pehrson|Guy Eric Schalnat|Mozilla Foundation"
     r"|Stefan Gustavson|Stephan M\. Bernsee|Michael Kremmel|GameSpy Industries|Andrei Alexandrescu)\b"
     r"|copyright notice in lua\.h|by the Xiph\.Org Foundation", re.I)
+# How older Unity editors mark an asset bought in the Asset Store, in its .meta file ("Free" and "Pro" say nothing).
+_STORE_LICENCE = re.compile(rb"^[ \t]*licenseType:[ \t]*Store[ \t]*\r?$", re.M)
 # Apple library bundles, Photon's products in its own folder, and where Unity's package manager unpacks a package's samples: Assets/Samples/<name>/<version>/.
 _BUNDLED = re.compile(r"\.(?:xc)?framework/|(?:^|/)assets/samples/[^/]+/\d+\.\d+[^/]*/|(?:^|/)photon/(?:fusion|quantum|photon)[^/]*/")
+# A built Unity game (<name>_Data next to <name>.exe) carries the Mono runtime's own files.
+_PLAYER_MONO = re.compile(r"(?:^|/)[^/]+_data/mono/")
 # "Copyright (C) 1994, 1995,\n# 1996  Free Software Foundation": the years push the name far away or onto the next line.
 _YEARS_WRAPPED = re.compile(r"((?:19|20)\d\d)[ \t]*,?[ \t]*\n[ \t*#;/]*(?:dnl[ \t]+)?(?=(?:19|20)\d\d\b|Free Software Foundation)")
 _YEAR_LIST = re.compile(r"(?:\b(?:19|20)\d\d\b[ \t,\-\u2013]*)+")
 _NAMESPACE = re.compile(r"^[ \t]*namespace[ \t]+([A-Za-z_]\w*)", re.M)
 OWN_NAMESPACE_SHARE = 0.30  # a namespace on this share of the team's C# lines is the team's
-NAME_RULES = {"known package folder", "general library folder", "general library file"}
+NAME_RULES = {"known package folder", "general library folder", "general library file", "Asset Store folder"}
 HEADER_LINES = 40
 MAIN_FOLDER_SHARE = 0.50  # a licensed folder with this much of the project's code is the game, not a library
 _HOLDER = re.compile(r"copyright(?:text)?[ \t:]*(?:(?:\(c\)|\u00a9)[ \t]*)?((?:[\d,\-\u2013 \t]|present|by\b)*[^\W\d_][^\n]*)", re.I)
@@ -301,6 +309,19 @@ LIBRARY_HOLDERS = {"lib", "libs", "library", "libraries", "plugins", "addons", "
 _LIBRARY_PAPERS = re.compile(r"^(?:licen[sc]e|copying|copyright|changelog|changes|authors|configure)(?:[-._].*)?$|^include$", re.I)
 UNITY_PACKAGE_PREFIXES = ("com.unity.", "com.google.", "com.facebook.", "com.demigiant.", "com.cysharp.",
                           "com.valvesoftware.", "com.epicgames.", "com.meta.", "com.oculus.")
+# Unreal's project settings: the company that makes the game.
+_COMPANY_NAME = re.compile(r"^[ \t]*CompanyName[ \t]*=[ \t]*\"?([^\"\r\n]*?)\"?[ \t]*\r?$", re.M)
+INSTALLED_PLUGIN_UNKNOWN = "installed plugin, maker or company unknown"
+LEGAL_ENDINGS = {"ltd", "pvt", "inc", "llc", "gmbh", "corp", "co", "limited"}
+
+
+def company_key(name: str) -> str:
+    """One spelling per company: capitals, punctuation and legal endings ("Pvt Ltd", "Inc.") do not matter."""
+    words = re.findall(r"[^\W_]+", name.casefold())
+    while len(words) > 1 and words[-1] in LEGAL_ENDINGS:
+        words.pop()
+    return " ".join(words)
+
 UPLUGIN_VENDORS = re.compile(r"epic games|audiokinetic|firelight|nvidia|valve|wwise|criware", re.I)
 # A licence file this high up describes the project itself, not one component inside it.
 _PROJECT_LEVEL_DIRS = {"", "assets/", "source/", "src/", "packages/", "scripts/", "plugins/", "game/", "client/", "server/"}
@@ -319,6 +340,8 @@ _GENERATED_HEADER = re.compile(
     re.I,
 )
 _DO_NOT_EDIT = re.compile(r"\bDO NOT (?:EDIT|MODIFY)\b")  # upper case on purpose: prose uses lower case
+# Generators that sign their output in an opening comment; only comments count, so code naming the tool does not.
+_GENERATOR_COMMENT = re.compile(r"\bGENERATED AUTOMATICALLY FROM\b|(?i:\bgenerated by the grpc\b|\bgenerated by haxe\b)")
 # What Unity's Shader Graph writes into the shader code it exports.
 _SHADER_EXPORT = re.compile(r"\"ShaderGraphShader\"\s*=\s*\"true\"|^\s*// GraphKeywords:|^\s*// Graph Functions\s*$", re.M)
 # The tool must sign the file itself: a comment line that starts with the statement and names a known tool. Looser
@@ -556,6 +579,13 @@ class Rules:
             for engine, d in projects for out in ENGINE_OUTPUT_DIRS.get(engine, ())
         }
         self._has_unreal = any(e == "Unreal" for e, _ in projects)
+        # {Unreal project folder + "/": names (lower case) of the plugins its .uproject lists with a MarketplaceURL}
+        self._uproject_market = {
+            (d.lower() + "/") if d else "": self._marketplace_in_uproject(tree / d) for e, d in projects if e == "Unreal"
+        }
+        # {Unreal project folder + "/": its CompanyName from Config/DefaultGame.ini, "" when not set}
+        self._company = {(d.lower() + "/") if d else "": self._company_name(tree / d) for e, d in projects if e == "Unreal"}
+        self._plugin_note: dict[str, str] = {}  # folder -> review note of the manifest that decided it
 
     def _component_root(self, root: str) -> bool:
         low = root.lower()
@@ -570,6 +600,8 @@ class Rules:
         for i, d in enumerate(dirs):
             if d in THIRD_PARTY_DIRS:
                 return "third-party folder"
+            if d in ASSET_STORE_DIRS:
+                return "Asset Store folder"  # only a name: the team's namespace or copyright line gives it back
             name = _FOLDER_VERSION.sub("", d)
             if name in KNOWN_PACKAGE_DIRS or d in KNOWN_PACKAGE_DIRS:
                 doubtful = name in OFTEN_WRAPPED or OWN_FOLDERS & set(dirs[:i])
@@ -582,6 +614,8 @@ class Rules:
                     return "known package folder"
         if _BUNDLED.search(low):
             return "bundled library or package sample"
+        if _PLAYER_MONO.search(low):
+            return "Unity's Mono runtime in a built game"
         if _LIBRARY_FILE.search(low):
             return "general library file"
         if self._in_engine_source(dirs):
@@ -688,31 +722,85 @@ class Rules:
         return True
 
     def _asset_store(self, rel: str) -> bool:
-        """Newer Unity editors record the store product in the asset's .meta file."""
-        meta = self.tree / (rel + ".meta")
-        return b"AssetOrigin:" in _head(meta, 8192)
+        """Unity records a store asset in its .meta file: newer editors the product, older ones the licence type."""
+        head = _head(self.tree / (rel + ".meta"), 8192)
+        return b"AssetOrigin:" in head or bool(_STORE_LICENCE.search(head))
 
     def _plugin_manifest(self, rel: str) -> str:
         """The nearest package.json / .uplugin above the file, when it names an outside publisher."""
         parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
         chain = []
-        verdict = ""
+        verdict = note = ""
         while parent:
             if parent in self._plugin_cache:
-                verdict = self._plugin_cache[parent]
+                verdict, note = self._plugin_cache[parent], self._plugin_note.get(parent, "")
                 break
             chain.append(parent)
             found = self._manifest_verdict(self.tree / parent)
             if found is not None:
-                verdict = found
+                verdict, note = found, self._plugin_note.get(parent, "")
                 break
             parent = parent.rsplit("/", 1)[0] if "/" in parent else ""
         for folder in chain:
             self._plugin_cache[folder] = verdict
+            if note:
+                self._plugin_note[folder] = note
         return verdict
 
     @staticmethod
-    def _manifest_verdict(folder: Path) -> str | None:
+    def _marketplace_in_uproject(folder: Path) -> set[str]:
+        """The plugins a .uproject in ``folder`` lists with a MarketplaceURL, by lower-case name."""
+        out: set[str] = set()
+        try:
+            names = sorted(n for n in os.listdir(folder) if n.lower().endswith(".uproject"))
+        except OSError:
+            return out
+        for name in names:
+            try:
+                data = json.loads(read_text(folder / name, limit=1_000_000) or "{}")
+            except json.JSONDecodeError:
+                continue
+            plugins = data.get("Plugins") if isinstance(data, dict) else None
+            for entry in plugins if isinstance(plugins, list) else []:
+                if isinstance(entry, dict) and str(entry.get("MarketplaceURL") or "").strip():
+                    out.add(str(entry.get("Name") or "").strip().lower())
+        out.discard("")
+        return out
+
+    @staticmethod
+    def _company_name(folder: Path) -> str:
+        """CompanyName in the project's Config/DefaultGame.ini, "" when the file or the name is missing."""
+        config = folder / "Config"
+        try:
+            ini = next((p for p in config.iterdir() if p.name.lower() == "defaultgame.ini"), None)
+        except OSError:
+            return ""
+        found = _COMPANY_NAME.search(read_text(ini, limit=1_000_000)) if ini else None
+        return found.group(1).strip() if found else ""
+
+    def _project_of(self, rel_folder: str, table: dict[str, Any]) -> str | None:
+        """The key of ``table`` for the deepest Unreal project folder holding ``rel_folder``, None outside them."""
+        low = rel_folder.lower() + "/"
+        inside = [p for p in table if low.startswith(p)]
+        return max(inside, key=len) if inside else None
+
+    def _installed_by_other(self, rel_folder: str, created_by: str) -> str:
+        """An installed plugin: third party when its maker is not the project's company. Without either name it stays
+        with the team, and its folder is listed for review."""
+        project = self._project_of(rel_folder, self._company)
+        company = self._company.get(project, "") if project is not None else ""
+        if not created_by.strip() or not company:
+            self._plugin_note[rel_folder] = INSTALLED_PLUGIN_UNKNOWN
+            return ""
+        same = company_key(created_by) == company_key(company)
+        return "" if same else "installed plugin by another maker"
+
+    def _listed_in_uproject(self, rel_folder: str, plugin: str) -> bool:
+        """Is the plugin in ``rel_folder`` inside an Unreal project whose .uproject lists it with a MarketplaceURL?"""
+        low = rel_folder.lower() + "/"
+        return any(low.startswith(prefix) and plugin.lower() in names for prefix, names in self._uproject_market.items())
+
+    def _manifest_verdict(self, folder: Path) -> str | None:
         """None: no manifest here, look higher. "": a manifest that does not name an outside publisher."""
         try:
             names = os.listdir(folder)
@@ -732,7 +820,13 @@ class Rules:
                 return "outside Unity package" if str(data.get("name") or "").startswith(UNITY_PACKAGE_PREFIXES) else ""
             if str(data.get("MarketplaceURL") or data.get("FabURL") or "").strip():
                 return "marketplace plugin"
-            return "vendor plugin" if UPLUGIN_VENDORS.search(str(data.get("CreatedBy") or "")) else ""
+            if self._listed_in_uproject(folder.relative_to(self.tree).as_posix(), name[: -len(".uplugin")]):
+                return "marketplace plugin in the .uproject"
+            if UPLUGIN_VENDORS.search(str(data.get("CreatedBy") or "")):
+                return "vendor plugin"
+            if data.get("Installed") is True:
+                return self._installed_by_other(folder.relative_to(self.tree).as_posix(), str(data.get("CreatedBy") or ""))
+            return ""
         return None
 
     def generated(self, rel: str) -> str:
@@ -751,7 +845,8 @@ class Rules:
         text = head.decode(enc or "utf-8", "replace")
         top = "\n".join(text.splitlines()[:15])
         # "Generated by ChatGPT" is AI evidence about handwritten code, not tool output.
-        if (_GENERATED_HEADER.search(top) or _DO_NOT_EDIT.search(top)) and not self.ai_header(top):
+        signed = _GENERATED_HEADER.search(top) or _DO_NOT_EDIT.search(top) or _GENERATOR_COMMENT.search(header_comments(top))
+        if signed and not self.ai_header(top):
             return "generated header"
         if low.endswith(".shader") and _SHADER_EXPORT.search(read_text(path)):
             return "shader exported by Shader Graph"
@@ -776,6 +871,10 @@ class Rules:
         low = rel.lower()
         if _OFTEN_COPIED.search(low):
             return "often copied scaling filter"
+        self._plugin_manifest(rel)
+        parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
+        if note := self._plugin_note.get(parent, ""):
+            return note
         names = AMBIGUOUS_DIRS | KNOWN_PACKAGE_DIRS | GENERAL_LIBRARY_DIRS
         return next((d for d in low.split("/")[:-1] if d in names), "")
 
@@ -957,14 +1056,87 @@ def person_key(name: str) -> str:
     return name.strip().rsplit("\\", 1)[-1].casefold()
 
 
+# Addresses that many people share or that a machine made up: never a reason to take two names for one person.
+SHARED_EMAIL = re.compile(
+    r"no-?reply|do-?not-?reply|(?:^|[.@])(?:localhost|localdomain|local|lan|internal|invalid|test|\(none\))$"
+    r"|@(?:[^@]+\.)?example\.(?:com|org|net)$"
+    r"|^(?:root|admin|administrator|user|users|nobody|none|unknown|unconfigured|anonymous|test|git|hg|svn|p4|perforce"
+    r"|team|dev|devs|developer|developers|info|support|contact|office|hello|mail|you|me|name|email)@",
+    re.I,
+)
+# GitHub gives every account its own noreply address, "login@" or "12345+login@users.noreply.github.com": unlike
+# other noreply addresses it belongs to one person. A login is letters, digits and single inner hyphens; apps
+# ("name[bot]") are not people.
+GITHUB_USER_NOREPLY = re.compile(r"^(?:\d+\+)?([a-z0-9](?:-?[a-z0-9])*)@users\.noreply\.github\.com$")
+MAX_NAMES_PER_EMAIL = 3  # an address used by more names than this is shared (a team or a placeholder), not one person
+# A real address: the part after the @ holds a dot between other characters ("bob@studio.example", not "bob@work").
+EMAIL_IN_TEXT = re.compile(r"([^\s<>@\"'(),;:]+)@(?:[^\s<>@\"'(),;:.]+\.)+[^\s<>@\"'(),;:.]+")
+
+
+def hide_email(name: str) -> str:
+    """An account or author name as it may be written out: any email address in it becomes the part before the @.
+    Addresses are only read to tell people apart; no output file, log or warning holds one. A name that only looks
+    like one, with no dot after the @ ("chatouille@work"), is shown unchanged."""
+    return EMAIL_IN_TEXT.sub(r"\1", name)
+
+
+def joinable_email(email: str) -> str:
+    """The address, in lower case, if names that share it can be taken for one person; else "". Empty, noreply,
+    localhost and machine names without a dot, placeholders, role addresses and build accounts are not. GitHub's
+    per-account noreply address is the one noreply address that is a person's."""
+    email = (email or "").strip().casefold()
+    if github := GITHUB_USER_NOREPLY.match(email):
+        return "" if BUILD_ACCOUNT.search(github.group(1)) else email
+    local, at, domain = email.rpartition("@")
+    if not at or not local or "." not in domain or SHARED_EMAIL.search(email) or BUILD_ACCOUNT.search(local):
+        return ""
+    return email
+
+
+def _join_by_email(people: dict[str, dict[str, Any]], emails: dict[str, set[str]]) -> tuple[dict[str, str], list[str]]:
+    """For each person key, the key of the person it is joined to (names sharing a usable address), and warnings."""
+    names_of: dict[str, set[str]] = {}
+    for key, found in emails.items():
+        for email in found:
+            names_of.setdefault(email, set()).add(key)
+    parent = {key: key for key in people}
+
+    def root(key: str) -> str:
+        while parent[key] != key:
+            parent[key] = parent[parent[key]]
+            key = parent[key]
+        return key
+
+    warnings = []
+    for email, keys in sorted(names_of.items()):
+        if len(keys) < 2:
+            continue
+        if len(keys) > MAX_NAMES_PER_EMAIL:
+            shown = ", ".join(f'"{n}"' for n in sorted(people[k]["name"] for k in keys))
+            warnings.append(f"{len(keys)} names use one email address ({shown}): more than {MAX_NAMES_PER_EMAIL}, so it "
+                            "is taken for a shared address and they are counted as different people")
+            continue
+        first, *rest = sorted(keys)
+        for key in rest:
+            a, b = root(first), root(key)
+            if a != b:
+                parent[max(a, b)] = min(a, b)
+    return {key: root(key) for key in people}, warnings
+
+
 def history_summary(
     commits: Iterable[dict[str, Any]], is_bot: Callable[[str, str], bool]
 ) -> dict[str, Any]:
-    """Commit count, contributors and development period from ``{"user", "date"}`` rows (ISO dates)."""
+    """Commit count, contributors and development period from ``{"user", "date"}`` rows (ISO dates).
+
+    A row may have ``email``: names (ignoring case) that share a usable address are one person (see
+    ``joinable_email``; an address used by more than ``MAX_NAMES_PER_EMAIL`` names joins nobody). A row with
+    ``in_period`` false counts as a commit, but its date is not part of the development period."""
     from datetime import datetime
 
     total = 0
     people: dict[str, dict[str, Any]] = {}
+    emails: dict[str, set[str]] = {}
     first = last = None
     unknown = 0
     for c in commits:
@@ -974,15 +1146,29 @@ def history_summary(
             unknown += 1
         else:
             key = person_key(name)
-            entry = people.setdefault(key, {"name": name, "commits": 0,
+            entry = people.setdefault(key, {"name": hide_email(name), "commits": 0,
                                             "automated": bool(is_bot(name, "")) or bool(BUILD_ACCOUNT.search(name))})
             entry["commits"] += 1
-        ts = datetime.fromisoformat(c["date"]) if c.get("date") else None
+            email = joinable_email(c.get("email") or "")
+            if email and not entry["automated"]:
+                emails.setdefault(key, set()).add(email)
+        ts = datetime.fromisoformat(c["date"]) if c.get("date") and c.get("in_period", True) else None
         if ts is None:
             continue
         first = ts if first is None or ts < first else first
         last = ts if last is None or ts > last else last
-    humans = [p for p in people.values() if not p["automated"]]
+    joined_to, warnings = _join_by_email(people, emails)
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for key, p in people.items():
+        if not p["automated"]:
+            groups.setdefault(joined_to[key], []).append(p)
+    humans = []
+    for members in groups.values():
+        members.sort(key=lambda p: (-p["commits"], p["name"].casefold()))
+        person = {**members[0], "commits": sum(p["commits"] for p in members)}
+        if len(members) > 1:
+            person["other_names"] = [p["name"] for p in members[1:]]
+        humans.append(person)
     machines = [p for p in people.values() if p["automated"]]
     return {
         "total_commits": total,
@@ -995,4 +1181,5 @@ def history_summary(
         "development_period": f"{first:%Y-%m-%d} to {last:%Y-%m-%d}" if first and last else "",
         "contributors": sorted(humans, key=lambda p: (-p["commits"], p["name"].casefold())),
         "automated": sorted(machines, key=lambda p: (-p["commits"], p["name"].casefold())),
+        "warnings": warnings,
     }

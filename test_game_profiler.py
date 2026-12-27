@@ -155,6 +155,21 @@ class TestSvnGame(unittest.TestCase):
                 self.assertNotIn(":pw@", proc.stdout + proc.stderr)
 
 
+class TestBotNames(unittest.TestCase):
+    def test_names_ending_in_bot_are_bots_and_people_are_not(self) -> None:
+        for name, email in (("acme[bot]", ""), ("acme[bot]", "12+acme[bot]@users.noreply.github.com"),
+                            ("Release Helper [bot]", ""), ("dependabot", "")):
+            self.assertTrue(gp.is_bot_author(name, email), name)
+        for name in ("Abbott", "Talbot", "bot", "Bottom Line", "Robot Studio", "[bot]x"):
+            self.assertFalse(gp.is_bot_author(name, ""), name)
+
+    def test_bot_accounts_are_not_counted_as_contributors(self) -> None:
+        rows = [{"user": "acme[bot]", "date": "2024-01-01T00:00:00+00:00"},
+                {"user": "Abbott", "date": "2024-01-02T00:00:00+00:00"}]
+        out = gp.game_metrics.history_summary(rows, gp.is_bot_author)
+        self.assertEqual((out["contributor_count"], out["automated_accounts"]), (1, 1))
+
+
 class TestOpenSource(unittest.TestCase):
     MIT = "MIT License\n\nCopyright (c) 2024 A\n\nPermission is hereby granted, free of charge, to any person"
 

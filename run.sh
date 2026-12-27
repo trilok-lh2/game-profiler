@@ -3,6 +3,8 @@
 # First run creates .venv, installs requirements and downloads scc and svn into .tools (if not on PATH, no admin).
 # Python 3.10+ is used if found, else a pinned standalone Python is downloaded into .tools/python (no admin).
 # For Plastic SCM it offers to install Unity's client (cm). SETUP_PLASTIC=1 installs it without asking, 0 never asks.
+# For Perforce it downloads Perforce's client (p4 r25.2, checked against its SHA-256) into .tools/bin, no admin.
+# For Mercurial it installs the pinned release (requirements-hg.txt, every file's SHA-256 checked) into .venv, no admin.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -102,6 +104,44 @@ if ! have_svn; then
   have_svn || fetch_svn || true
   hash -r
   have_svn || echo "note: svn could not be set up, so Subversion projects cannot be read. Check the internet connection and re-run."
+fi
+
+# p4 (Perforce): Perforce's own client is one file. Only .tools changes; without it the page still opens.
+fetch_p4() {
+  local dir sum
+  case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64)  dir=linux26x86_64; sum=8fdaee81e28b5a46e0c241acd97ddeceea388af374cadd57221c2e01b4cb0489;;
+    Linux-aarch64) dir=linux26aarch64; sum=b533066632ba80a7a39699d698b89e114af86805c4f3a6c6b40242c5afabdbe3;;
+    Darwin-arm64)  dir=macosx12arm64; sum=1e7a08f69ac5e73dc765ea6956684b6a85c54e30222a596693c9b643ea6846d3;;
+    *) echo "Perforce publishes no p4 r25.2 for $(uname -s) $(uname -m). Install p4 yourself, or use run-docker."; return 1;;
+  esac
+  echo "downloading p4, the Perforce client r25.2 (one time, ~12 MB)..."
+  mkdir -p .tools/bin
+  download "https://cdist2.perforce.com/perforce/r25.2/bin.${dir}/p4" .tools/bin/p4.download || {
+    rm -f .tools/bin/p4.download
+    echo "p4 could not be downloaded: cdist2.perforce.com is blocked or this computer is offline."
+    return 1; }
+  [[ $(sha256 .tools/bin/p4.download) == "$sum" ]] || {
+    rm -f .tools/bin/p4.download
+    echo "The downloaded p4 does not match the SHA-256 it should have, so it was not used. Perforce may have replaced the file."
+    return 1; }
+  chmod +x .tools/bin/p4.download && mv .tools/bin/p4.download .tools/bin/p4
+}
+have_p4() { p4 -V >/dev/null 2>&1; }
+if ! have_p4; then
+  export PATH="$PWD/.tools/bin:$PATH"
+  hash -r
+  have_p4 || fetch_p4 || true
+  hash -r
+  have_p4 || echo "note: p4 is missing, so Perforce projects cannot be read. Allow cdist2.perforce.com, or install p4, and re-run."
+fi
+
+# Mercurial: installed into .venv on its own (also into an existing .venv). Without it the page still opens.
+have_hg() { .venv/bin/python -c 'import mercurial.util' >/dev/null 2>&1; }
+if ! have_hg; then
+  echo "installing Mercurial 7.2.6 into .venv (one time, every file checked against its SHA-256)..."
+  .venv/bin/python -m pip install -q --disable-pip-version-check --require-hashes -r requirements-hg.txt || true
+  have_hg || echo "note: Mercurial could not be installed (offline, or pypi.org blocked), so Mercurial repositories cannot be read. The page opens anyway; re-run to retry."
 fi
 
 # cm (Plastic): Unity's installer is large and needs admin rights, so ask first.

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Launch the game-profiler web UI in Docker on macOS / Linux. The image holds every tool (cm only on Intel/AMD).
+# Launch the game-profiler web UI in Docker on macOS / Linux. The image holds every tool (p4 and Mercurial too; cm
+# only on Intel/AMD). Mercurial repositories go in ./hg-repos (LOCAL_HG_REPOS_DIR), mounted read-only.
 # Offers to install Docker when it is missing (needs admin rights).
 set -euo pipefail
 cd "$(dirname "$0")"

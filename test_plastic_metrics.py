@@ -167,6 +167,12 @@ class TestChurn(PlasticStubCase):
         # deleted file counted from the deleted revision; a move is 0/0
         self.assertEqual((recs["4"]["additions"], recs["4"]["deletions"]), (0, 2))
 
+    def test_owner_addresses_are_not_written(self) -> None:
+        _, merges, recs = self.export()
+        self.assertEqual({r["author_name"] for r in recs.values()}, {"alice", "bob", "ci-bot"})
+        self.assertEqual({r["author_email"] for r in recs.values()}, {""})
+        self.assertNotIn("x.io", json.dumps([recs, merges]))
+
     def test_moved_and_edited_file_is_listed_once_and_compared_with_its_old_path(self) -> None:
         items = {i["path"]: i for i in pl.changeset_items(self.conn(), "game", 5)}
         self.assertEqual({p: (i["status"], i["old_path"]) for p, i in items.items()},

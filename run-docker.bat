@@ -1,5 +1,6 @@
 @echo off
-rem Launch the game-profiler web UI in Docker on Windows. Double-click this file. The image holds every tool.
+rem Launch the game-profiler web UI in Docker on Windows. Double-click this file. The image holds every tool, p4 and
+rem Mercurial too. Mercurial repositories go in .\hg-repos (LOCAL_HG_REPOS_DIR), mounted read-only.
 rem Offers to install Docker Desktop when it is missing (needs admin rights, and usually a restart).
 setlocal
 cd /d "%~dp0"

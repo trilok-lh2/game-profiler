@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import html
 import json
+import logging
 import os
 import platform
 import re
@@ -12,6 +14,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import traceback
 import webbrowser
@@ -21,7 +24,7 @@ from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 
@@ -39,6 +42,8 @@ UI_LOG_LOCK = threading.Lock()
 # half-written (U2).
 ZIP_LOCK = threading.Lock()
 
+import hg_metrics  # noqa: E402
+import p4_metrics  # noqa: E402
 import plastic_metrics  # noqa: E402
 import summary_xlsx  # noqa: E402
 import svn_metrics  # noqa: E402
@@ -112,7 +117,7 @@ def redact_command_for_logs(command: list[str]) -> list[str]:
 def safe_form_settings_for_logs(settings: dict[str, Any] | None) -> dict[str, Any]:
     if not settings:
         return {}
-    blocked = {"password", "svn_password", "plastic_password"}
+    blocked = {"password", "svn_password", "plastic_password", P4_PASSWORD_FIELD}
     return {
         key: value
         for key, value in settings.items()
@@ -239,6 +244,8 @@ def extract_form_settings(fields: dict[str, list[str]]) -> dict[str, Any]:
         "resume_run_dir": text("resume_run_dir"),
         "selected_repos": "\n".join(extract_selected_repos(fields)),
         "manual_repos": "\n".join(parse_repo_selectors(text("manual_repos"))),
+        **p4_form_settings(fields),
+        **hg_form_settings(fields),
     }
 
 
@@ -636,6 +643,10 @@ def is_docker_mode() -> bool:
     return os.environ.get("EXTRACT_UI_DOCKER", "").strip().lower() in {"1", "true", "yes"}
 
 
+def hg_repos_dir() -> str:
+    return hg_default_repos_dir(is_docker_mode(), ROOT)
+
+
 def default_plastic_workspaces_dir() -> str:
     """Folder of already-updated Plastic workspaces named after their repositories, used instead of downloading."""
     return os.environ.get(
@@ -650,6 +661,679 @@ def default_svn_workingcopies_dir() -> str:
         "DEFAULT_SVN_WORKINGCOPIES_DIR",
         "/data/svn-workingcopies" if is_docker_mode() else str((ROOT / "svn-workingcopies").resolve()),
     )
+
+
+def _form_text(fields: dict[str, list[str]], name: str) -> str:
+    return fields.get(name, [""])[0].strip()
+
+
+def _form_lines(text: str) -> list[str]:
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+# ── Perforce ────────────────────────────────────────────────────────────────
+# The Perforce mode of the browser UI: its form, its browser script and its server handlers.
+#
+# The password reaches the server only in the request that needs it (browse, history preview, start); it is given
+# to ``p4`` in the environment, never saved in the form settings, the UI state, the browser's storage or a log line.
+
+P4_PASSWORD_FIELD = "p4_password"
+P4_TREE_SOURCES = ("download", "full", "local")
+# Form fields kept between visits (in the browser and in the UI state). Never the password.
+P4_SETTINGS = ("p4_port", "p4_user", "p4_fingerprint", "p4_paths", "p4_history", "p4_changelist", "p4_tree_source",
+            "p4_local_dir", "p4_workspace", "p4_client_prefix")
+
+
+def p4_default_workspaces_dir(docker: bool, root: Path) -> str:
+    """Folder of synced Perforce workspaces (mounted read-only in Docker), used instead of downloading."""
+    return os.environ.get("DEFAULT_P4_WORKSPACES_DIR",
+                          "/data/p4-workspaces" if docker else str((root / "p4-workspaces").resolve()))
+
+
+def p4_form_settings(fields: dict[str, list[str]]) -> dict[str, str]:
+    out = {name: _form_text(fields, name) for name in P4_SETTINGS}
+    out["p4_tree_source"] = out["p4_tree_source"] if out["p4_tree_source"] in P4_TREE_SOURCES else "download"
+    return out
+
+
+def _p4_histories(text: str) -> dict[str, str]:
+    """``PATH=HISTORY`` lines -> ``{normalized path: normalized history}``. Raises ValueError."""
+    out = {}
+    for line in _form_lines(text):
+        path, sep, history = line.rpartition("=")
+        if not sep:
+            raise ValueError(f"history path line without PATH=: {line!r}")
+        out[p4_metrics.normalize_depot_path(path)] = p4_metrics.normalize_depot_path(history)
+    return out
+
+
+def _p4_connect(fields: dict[str, list[str]]) -> p4_metrics.P4Conn:
+    port, user = _form_text(fields, "p4_port"), _form_text(fields, "p4_user")
+    if not port or not user:
+        raise ValueError("Enter the Perforce server and user first.")
+    conn = p4_metrics.P4Conn(port=port, user=user, password=fields.get(P4_PASSWORD_FIELD, [""])[0])
+    p4_metrics.connect(conn, fingerprint=_form_text(fields, "p4_fingerprint"))
+    return conn
+
+
+def _p4_respond_error(log: Callable[..., None], what: str, fields: dict[str, list[str]], exc: Exception,
+                   ) -> tuple[int, dict[str, Any]]:
+    log(f"{what} failed port={_form_text(fields, 'p4_port')!r} user={_form_text(fields, 'p4_user')!r}: {str(exc)[:300]}")
+    return HTTPStatus.BAD_REQUEST, {"error": str(exc)[:500]}
+
+
+def p4_discover(fields: dict[str, list[str]], log: Callable[..., None]) -> tuple[int, dict[str, Any]]:
+    """What is below ``p4_browse``: the depots ("" ), a stream depot's streams, or a folder's sub-folders.
+
+    Each item: ``{path, label, open (has something below), add (can be measured)}``."""
+    where = _form_text(fields, "p4_browse").rstrip("/")
+    try:
+        conn = _p4_connect(fields)
+        if not where:
+            items = [{"path": f"//{d['name']}", "label": f"//{d['name']}  ({d['type']} depot)", "open": True,
+                      "add": d["type"] != "stream"} for d in p4_metrics.list_depots(conn)]
+        else:
+            if not where.startswith("//") or any(ch in where for ch in "@#*") or "..." in where:
+                raise ValueError(f"not a depot folder: {where!r}")
+            depot = where[2:].split("/", 1)[0]
+            types = {d["name"]: d["type"] for d in p4_metrics.list_depots(conn)}
+            if "/" not in where[2:] and types.get(depot) == "stream":
+                items = [{"path": s["stream"], "label": f"{s['stream']}  ({s['type']}"
+                          + (f", parent {s['parent']}" if s["parent"] != "none" else "") + ")", "open": True, "add": True}
+                         for s in sorted(p4_metrics.list_streams(conn, depot), key=lambda s: s["stream"].lower())]
+            else:
+                items = [{"path": d["dir"], "label": d["dir"], "open": True, "add": True}
+                         for d in p4_metrics.run_marshal(conn, "dirs", f"{where}/*", timeout=120) if d.get("dir")]
+        log(f"Discover p4 ok port={conn.port!r} user={conn.user!r} at={where or '//'!r} count={len(items)}")
+    except Exception as exc:  # noqa: BLE001 - P4Error messages carry no credentials (scrubbed)
+        return _p4_respond_error(log, "Discover p4", fields, exc)
+    return HTTPStatus.OK, {"at": where, "items": items}
+
+
+def p4_preview(fields: dict[str, list[str]], log: Callable[..., None]) -> tuple[int, dict[str, Any]]:
+    """For each lines path: where its commits are counted from, as the run will do it, so the user sees and can
+    change it before starting. A row with an error blocks the start."""
+    try:
+        paths = _form_lines(fields.get("p4_paths", [""])[0])
+        if not paths:
+            raise ValueError("Add at least one depot path or stream.")
+        given = _p4_histories(fields.get("p4_history", [""])[0])
+        conn = _p4_connect(fields)
+    except Exception as exc:  # noqa: BLE001
+        return _p4_respond_error(log, "Preview p4", fields, exc)
+    rows = []
+    for raw in paths:
+        row: dict[str, Any] = {"input": raw}
+        try:
+            path = p4_metrics.normalize_depot_path(raw)
+            row["path"] = path
+            suggested = p4_metrics.resolve_scope(conn, path)
+            scope = p4_metrics.resolve_scope(conn, path, given.get(path, "")) if path in given else suggested
+            row.update(
+                stream=scope.stream, history=[p + "..." for p in scope.history],
+                suggested=[p + "..." for p in suggested.history], override=given.get(path, ""),
+                warnings=scope.warnings)
+        except Exception as exc:  # noqa: BLE001
+            row["error"] = str(exc)[:300]
+        rows.append(row)
+    log(f"Preview p4 ok port={conn.port!r} user={conn.user!r} paths={len(rows)}")
+    return HTTPStatus.OK, {"rows": rows}
+
+
+def p4_add_to_command(fields: dict[str, list[str]], command: list[str], env: dict[str, str], *, resume: bool,
+                   workspaces_dir: str) -> str:
+    """Append the Perforce options to the profiler command; "" when fine, else the error to show."""
+    password = fields.get(P4_PASSWORD_FIELD, [""])[0]
+    if password:
+        env["P4_PASSWORD"] = password  # the environment only: never argv, never a file
+    if resume:
+        return ""  # the targets come from the run's repos.json
+    port, user = _form_text(fields, "p4_port"), _form_text(fields, "p4_user")
+    paths = _form_lines(fields.get("p4_paths", [""])[0])
+    if not (port and user and paths):
+        return "Enter the Perforce server and user, and choose at least one depot path or stream."
+    try:
+        normalized = [p4_metrics.normalize_depot_path(p) for p in paths]
+        histories = _p4_histories(fields.get("p4_history", [""])[0])
+    except ValueError as exc:
+        return str(exc)
+    command.extend(["--p4-port", port, "--p4-user", user])
+    for path in normalized:
+        command.extend(["--p4-path", path])
+    for path, history in histories.items():
+        if path in normalized:
+            command.extend(["--p4-history-path", f"{path}={history}"])
+    changelist = _form_text(fields, "p4_changelist")
+    if changelist:
+        if not changelist.isdigit() or int(changelist) < 1:
+            return "The changelist must be a submitted changelist number, or empty for the newest."
+        command.extend(["--p4-changelist", str(int(changelist))])
+    for flag, name in (("--p4-fingerprint", "p4_fingerprint"), ("--p4-client-prefix", "p4_client_prefix")):
+        if _form_text(fields, name):
+            command.extend([flag, _form_text(fields, name)])
+    source = _form_text(fields, "p4_tree_source")
+    if source == "full":
+        command.append("--p4-full-download")
+    elif source == "local":
+        root = Path(workspaces_dir)
+        if not root.is_dir():
+            return ("Workspaces folder not found. Put your synced Perforce workspaces in ./p4-workspaces "
+                    "(or set DEFAULT_P4_WORKSPACES_DIR), or choose to download from the server.")
+        sub = _form_text(fields, "p4_local_dir").strip("/\\")
+        if sub:
+            if len(normalized) != 1:
+                return "A workspace folder can be given for one depot path at a time."
+            folder = (root / sub).resolve()
+            if root.resolve() != folder and root.resolve() not in folder.parents:
+                return "The workspace folder must be inside the workspaces folder."
+            command.extend(["--p4-local-dir", f"{normalized[0]}={folder}"])
+        else:
+            command.extend(["--p4-local-root", str(root)])
+        if _form_text(fields, "p4_workspace"):
+            command.extend(["--p4-workspace", _form_text(fields, "p4_workspace")])
+    return ""
+
+
+P4_CHOICE_HTML = """
+  <label class="choice"><input type="radio" name="mode" value="p4"> <strong>Perforce (server)</strong><span class="small">Depot paths and streams on a Perforce (Helix Core) server. Read-only; needs <code>p4</code> on the machine running this UI (the Docker image has it).</span></label>"""
+
+P4_FIELDS_HTML = """
+  <div id="p4-fields" class="hidden">
+    <label class="field">Server<span class="req">*</span> <span class="small">(P4PORT)</span></label><input name="p4_port" id="p4-port" placeholder="ssl:perforce.example.com:1666" autocomplete="off" spellcheck="false">
+    <label class="field">User<span class="req">*</span></label><input name="p4_user" id="p4-user" autocomplete="off" spellcheck="false">
+    <label class="field">Password <span class="small">(held in memory for this run only; given to p4 in its environment)</span></label><input name="p4_password" id="p4-password" type="password" autocomplete="off" spellcheck="false">
+    <label class="field">SSL fingerprint <span class="small">(only for an <code>ssl:</code> server: the fingerprint your Perforce admin confirmed; it is never accepted automatically)</span></label><input name="p4_fingerprint" id="p4-fingerprint" autocomplete="off" spellcheck="false">
+    <label class="field">Where do the files come from?</label>
+    <select name="p4_tree_source" id="p4-tree-source"><option value="download">Download the changelist: code and the files the rules read (binary assets stay empty placeholders)</option><option value="full">Download every file of the changelist, binary assets included</option><option value="local">Use a workspace I already synced on this computer</option></select>
+    <div id="p4-local-fields" class="hidden">
+      <p class="notice"><strong>Synced workspace:</strong> put it in the workspaces folder (default <code>./p4-workspaces</code>, or <code>DEFAULT_P4_WORKSPACES_DIR</code>; read-only in Docker). It is read in place and never changed: no <code>p4</code> command runs in it.</p>
+      <label class="field">Folder inside the workspaces folder <span class="small">(empty: found as <code>&lt;path under the depot&gt;</code> or <code>&lt;depot&gt;/&lt;path&gt;</code>; one depot path only when given)</span></label><input name="p4_local_dir" id="p4-local-dir" placeholder="studio-ws" autocomplete="off" spellcheck="false">
+      <label class="field">Workspace name <span class="small">(recommended: every file's revision is compared with the changelist; without it only names and sizes are)</span></label><input name="p4_workspace" id="p4-workspace" autocomplete="off" spellcheck="false">
+    </div>
+    <div class="inline-actions"><button type="button" id="p4-browse-root" class="secondary">Load depots and streams</button><span class="small" id="p4-browse-at"></span></div>
+    <div id="p4-browser" class="repo-picker hidden"></div>
+    <p class="notice"><strong>Perforce:</strong> each path becomes one row. Load depots and streams lists the depots, streams and folders: Open goes into one, Add puts it in the list below. Lines are counted on that path (one branch or stream) at the pinned changelist; commits on its history path, which Show history paths shows before the run and you can change. Nothing on the server is changed: only reading commands run, and a download goes through a temporary client that is deleted at the end. Reading file lists and line counts of the history has its own time limit (<code>P4_DETAIL_TIMEOUT</code>); what does not fit is left out with a warning. The password is never written to disk, logs or the archive: <code>p4 login -p</code> turns it into a ticket for the run only.</p>
+    <label class="field">Depot paths or streams<span class="req">*</span></label>
+    <textarea name="p4_paths" id="p4-paths" placeholder="//depot/Game/Main&#10;//GameStreams/main"></textarea>
+    <p class="notice">One depot path or stream per line. Add them from the list above, or type them.</p>
+    <div class="inline-actions"><button type="button" id="p4-preview" class="secondary">Show history paths</button><span class="small" id="p4-preview-state"></span></div>
+    <div id="p4-preview-box"></div>
+    <textarea name="p4_history" id="p4-history" hidden></textarea>
+    <label class="field">Changelist <span class="small">(empty: the newest submitted one when the run starts; files and history both stop there)</span></label><input name="p4_changelist" id="p4-changelist" type="number" min="1" autocomplete="off">
+    <label class="field">Temporary client name prefix <span class="small">(optional, for servers whose triggers require a name pattern; the client is <code>&lt;prefix&gt;lh2-profiler-&lt;random&gt;</code> and is deleted at the end)</span></label><input name="p4_client_prefix" id="p4-client-prefix" autocomplete="off" spellcheck="false">
+  </div>"""
+
+P4_SCRIPT = r"""<script>
+(function(){
+const $=s=>document.querySelector(s);
+const val=n=>(($('[name='+n+']')||{}).value||'').trim();
+let userHistory={};   // normalized path -> history path the user typed
+let previewedKey=null, previewRows=[];
+function conn(){ return {p4_port:val('p4_port'), p4_user:val('p4_user'), p4_password:($('#p4-password')||{}).value||'', p4_fingerprint:val('p4_fingerprint')}; }
+function paths(){ return val('p4_paths').split(/\n+/).map(s=>s.trim()).filter(Boolean); }
+function historyLines(){ return Object.entries(userHistory).filter(([,v])=>v).map(([p,v])=>p+'='+v); }
+function syncHistory(){ $('#p4-history').value=historyLines().join('\n'); }
+function key(){ return JSON.stringify([conn().p4_port, conn().p4_user, paths(), historyLines()]); }
+function showState(){
+  const el=$('#p4-preview-state');
+  if (!paths().length) { el.textContent=''; return; }
+  el.textContent = previewedKey===key() ? 'History paths checked.' : 'Press Show history paths to check where commits are counted from.';
+  el.className='small '+(previewedKey===key() ? 'success-text' : 'warning-text');
+}
+function addPath(path){
+  const list=paths(); if (!list.includes(path)) list.push(path);
+  $('#p4-paths').value=list.join('\n'); showState(); preview();
+}
+async function browse(where){
+  showFormError('');
+  const box=$('#p4-browser'); const button=$('#p4-browse-root');
+  setButtonLoading(button, true, 'Load depots and streams');
+  box.innerHTML='<p class="picker-loading">Reading depots and streams from the Perforce server…</p>'; box.classList.remove('hidden');
+  try {
+    const payload=await postDiscover('/discover/p4', {...conn(), p4_browse:where||''});
+    $('#p4-browse-at').textContent=payload.at ? 'In '+payload.at : 'Depots';
+    box.innerHTML='';
+    if (payload.at) {
+      const up=payload.at.lastIndexOf('/')>1 ? payload.at.slice(0, payload.at.lastIndexOf('/')) : '';
+      const row=document.createElement('div'); row.className='repo-option';
+      const b=document.createElement('button'); b.type='button'; b.className='secondary'; b.textContent='Up'; b.onclick=()=>browse(up);
+      row.appendChild(b); box.appendChild(row);
+    }
+    if (!payload.items.length) { const p=document.createElement('p'); p.className='picker-empty'; p.textContent='Nothing below this folder.'; box.appendChild(p); }
+    payload.items.forEach(item=>{
+      const row=document.createElement('div'); row.className='repo-option';
+      const name=document.createElement('span'); name.textContent=item.label; name.style.flex='1';
+      row.appendChild(name);
+      if (item.open) { const b=document.createElement('button'); b.type='button'; b.className='secondary'; b.textContent='Open'; b.onclick=()=>browse(item.path); row.appendChild(b); }
+      if (item.add) { const b=document.createElement('button'); b.type='button'; b.className='secondary'; b.textContent='Add'; b.onclick=()=>addPath(item.path); row.appendChild(b); }
+      box.appendChild(row);
+    });
+  } catch (error) {
+    box.classList.add('hidden'); showFormError(error.message);
+  } finally { setButtonLoading(button, false); }
+}
+function cell(tr, text, mono){ const td=document.createElement('td'); td.textContent=text; if (mono) td.style.fontFamily='var(--mono)'; tr.appendChild(td); return td; }
+function renderPreview(rows){
+  const box=$('#p4-preview-box'); box.innerHTML='';
+  const table=document.createElement('table');
+  const head=document.createElement('tr'); ['Lines from','Commits counted from','Change it to'].forEach(t=>{ const th=document.createElement('th'); th.textContent=t; head.appendChild(th); });
+  table.appendChild(head);
+  rows.forEach(row=>{
+    const tr=document.createElement('tr');
+    cell(tr, (row.path||row.input)+(row.stream ? '  (stream '+row.stream+')' : ''), true);
+    if (row.error) { const td=cell(tr, row.error); td.className='bad'; td.colSpan=2; table.appendChild(tr); return; }
+    const td=cell(tr, row.history.join(', '), true);
+    if (row.override) td.appendChild(Object.assign(document.createElement('div'), {className:'small', textContent:'suggested: '+row.suggested.join(', ')}));
+    (row.warnings||[]).forEach(w=>td.appendChild(Object.assign(document.createElement('div'), {className:'small warning-text', textContent:w})));
+    const inputCell=document.createElement('td');
+    const input=document.createElement('input'); input.dataset.path=row.path; input.value=userHistory[row.path]||''; input.placeholder='e.g. //depot/Game'; input.spellcheck=false;
+    input.addEventListener('input', ()=>{ userHistory[row.path]=input.value.trim(); syncHistory(); showState(); persistFormSettings(readFormSettings()); });
+    inputCell.appendChild(input); tr.appendChild(inputCell); table.appendChild(tr);
+  });
+  box.appendChild(table);
+}
+async function preview(){
+  showFormError('');
+  if (!paths().length) { $('#p4-preview-box').innerHTML=''; showState(); return false; }
+  const button=$('#p4-preview'); setButtonLoading(button, true, 'Show history paths');
+  const asked=key();
+  try {
+    syncHistory();
+    const payload=await postDiscover('/preview/p4', {...conn(), p4_paths:paths().join('\n'), p4_history:historyLines().join('\n')});
+    previewRows=payload.rows; renderPreview(previewRows);
+    previewedKey = previewRows.some(r=>r.error) ? null : asked;
+    return previewedKey!==null;
+  } catch (error) { previewedKey=null; showFormError(error.message); return false; }
+  finally { setButtonLoading(button, false); showState(); }
+}
+function chooseSource(){ $('#p4-local-fields').classList.toggle('hidden', val('p4_tree_source')!=='local'); }
+window.p4ReadSettings=function(data){
+  syncHistory();
+  const out={};
+  ['p4_port','p4_user','p4_fingerprint','p4_paths','p4_history','p4_changelist','p4_tree_source','p4_local_dir','p4_workspace','p4_client_prefix'].forEach(n=>out[n]=data.get(n)||'');
+  return out;   // never the password
+};
+window.p4RestoreSettings=function(settings){
+  ['p4_port','p4_user','p4_fingerprint','p4_paths','p4_history','p4_changelist','p4_local_dir','p4_workspace','p4_client_prefix'].forEach(n=>{ const el=$('[name='+n+']'); if (el && settings[n]!=null) el.value=settings[n]; });
+  if (settings.p4_tree_source) $('#p4-tree-source').value=settings.p4_tree_source;
+  userHistory={};
+  (settings.p4_history||'').split(/\n+/).filter(Boolean).forEach(line=>{ const i=line.lastIndexOf('='); if (i>0) userHistory[line.slice(0,i)]=line.slice(i+1); });
+  chooseSource(); showState();
+};
+// The start is refused until the history paths of exactly these paths were shown: the run counts commits there.
+window.p4Validate=function(errors){
+  if (!val('p4_port')) errors.push(['p4-port','Enter the Perforce server (P4PORT).']);
+  if (!val('p4_user')) errors.push(['p4-user','Enter the Perforce user.']);
+  if (!paths().length) errors.push(['p4-paths','Load depots and streams and add some, or type depot paths.']);
+  else if (previewedKey!==key()) {
+    errors.push(['p4-paths','Check where commits are counted from (below), then press Create output again.']);
+    if (val('p4_port') && val('p4_user')) preview();
+  }
+};
+document.addEventListener('DOMContentLoaded', ()=>{
+  $('#p4-browse-root').addEventListener('click', ()=>browse(''));
+  $('#p4-preview').addEventListener('click', preview);
+  $('#p4-tree-source').addEventListener('change', chooseSource);
+  $('#p4-paths').addEventListener('input', showState);
+  ['p4_port','p4_user'].forEach(n=>$('[name='+n+']').addEventListener('input', showState));
+  chooseSource();
+});
+})();
+</script>"""
+
+
+# ── Mercurial ───────────────────────────────────────────────────────────────
+# The Mercurial mode of the browser UI: its form, its browser script and its server handlers.
+#
+# The repositories are folders in the repositories folder (``./hg-repos``, ``DEFAULT_HG_REPOS_DIR``; read-only in
+# Docker). Before a run the UI shows every open head of each repository and the one that will be measured; the user
+# can pick another. A head chosen only for being the newest has to be confirmed (or another picked) before the run
+# starts: the server checks that too.
+
+# Form fields kept between visits (in the browser and in the UI state).
+HG_SETTINGS = ("hg_repos", "hg_branch", "hg_rev", "hg_heads", "hg_picks")
+HG_MAX_HEADS_SHOWN = 50  # open heads listed (with a file count each) per repository
+HG_MISSING = ("Mercurial is missing. Close the profiler and start it with run.bat, run.sh or run.command, which set it up "
+           "(or: python -m pip install --require-hashes -r requirements-hg.txt).")
+HG_NO_FOLDER = "Repositories folder not found. Put your Mercurial repositories in ./hg-repos (or set DEFAULT_HG_REPOS_DIR)."
+
+# What the last hg_preview showed for each set of inputs: (folder, branch, rev, heads) -> measured node, or "" when that
+# head was chosen only for being the newest (it must be confirmed by picking it).
+_HG_PREVIEWED: dict[tuple[str, str, str, str], str] = {}
+_HG_LOCK = threading.Lock()
+
+
+def hg_default_repos_dir(docker: bool, root: Path) -> str:
+    """Folder of local Mercurial repositories, one per sub-folder (mounted read-only in Docker)."""
+    return os.environ.get("DEFAULT_HG_REPOS_DIR", "/data/hg-repos" if docker else str((root / "hg-repos").resolve()))
+
+
+def hg_form_settings(fields: dict[str, list[str]]) -> dict[str, str]:
+    return {name: _form_text(fields, name) for name in HG_SETTINGS}
+
+
+def _hg_names(fields: dict[str, list[str]]) -> list[str]:
+    out: list[str] = []
+    for name in _form_lines(fields.get("hg_repos", [""])[0]):
+        name = name.strip("/\\")
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def _hg_folder(root: Path, name: str) -> Path:
+    """The repository folder ``name`` inside the repositories folder. Raises ValueError."""
+    folder = (root / name).resolve()
+    base = root.resolve()
+    if folder == base or base not in folder.parents:
+        raise ValueError(f"{name}: the repository must be a folder inside the repositories folder")
+    if not (folder / ".hg").is_dir():
+        raise ValueError(f"{name}: not a Mercurial repository (no .hg folder) in the repositories folder")
+    return folder
+
+
+def _hg_per_name(text: str, names: list[str], what: str, *, shared: bool) -> dict[str, str]:
+    """``NAME=VALUE`` lines, or one bare ``VALUE`` for every repository (``shared``) or for the only one.
+
+    Raises ValueError."""
+    out: dict[str, str] = {}
+    bare = ""
+    for line in _form_lines(text):
+        key, sep, value = line.rpartition("=")
+        if sep and key.strip().strip("/\\") in names:
+            out[key.strip().strip("/\\")] = value.strip()
+        elif sep and key.strip():
+            raise ValueError(f"{what}: {key.strip()} is not one of the repositories chosen")
+        elif bare:
+            raise ValueError(f"{what}: give one value, or NAME=VALUE lines, one per repository")
+        else:
+            bare = line
+    if bare:
+        if not shared and len(names) > 1:
+            raise ValueError(f"{what} names commits of one repository: with several, write NAME=VALUE lines")
+        for name in names:
+            out.setdefault(name, bare)
+    return out
+
+
+def _hg_heads(text: str, what: str) -> str:
+    nodes = [n.lower() for n in re.split(r"[\s,]+", text) if n]
+    bad = [n for n in nodes if not re.fullmatch(r"[0-9a-f]{40}", n)]
+    if bad:
+        raise ValueError(f"{what}: saved heads are full 40-character hashes (from hg_source.json), not {bad[0]!r}")
+    return ",".join(nodes)
+
+
+def _hg_inputs(fields: dict[str, list[str]], root: Path) -> list[dict[str, Any]]:
+    """One entry per chosen repository: folder, branch, rev (the head picked in the hg_preview first), heads, picked.
+
+    Raises ValueError."""
+    names = _hg_names(fields)
+    if not names:
+        raise ValueError("Choose at least one repository from the repositories folder.")
+    branches = _hg_per_name(fields.get("hg_branch", [""])[0], names, "Branch or bookmark", shared=True)
+    revs = _hg_per_name(fields.get("hg_rev", [""])[0], names, "Commit", shared=False)
+    heads = _hg_per_name(fields.get("hg_heads", [""])[0], names, "Saved heads", shared=False)
+    picks = _hg_per_name(fields.get("hg_picks", [""])[0], names, "Picked head", shared=False)
+    out = []
+    for name in names:
+        pick = picks.get(name, "").lower()
+        if pick and not re.fullmatch(r"[0-9a-f]{40}", pick):
+            raise ValueError(f"{name}: the picked head is not a full hash")
+        out.append({"name": name, "folder": _hg_folder(root, name), "branch": "" if pick else branches.get(name, ""),
+                    "rev": pick or revs.get(name, ""), "heads": _hg_heads(heads.get(name, ""), f"{name} saved heads"),
+                    "picked": bool(pick)})
+    return out
+
+
+def _hg_key(entry: dict[str, Any]) -> tuple[str, str, str, str]:
+    return (str(entry["folder"]), entry["branch"], entry["rev"], entry["heads"])
+
+
+def hg_discover(fields: dict[str, list[str]], log: Callable[..., None], repos_dir: str) -> tuple[int, dict[str, Any]]:
+    """The Mercurial repositories in the repositories folder: each sub-folder with a ``.hg`` folder."""
+    root = Path(repos_dir)
+    if not root.is_dir():
+        return HTTPStatus.BAD_REQUEST, {"error": HG_NO_FOLDER}
+    items = [{"path": d.name, "label": d.name, "add": True}
+             for d in sorted(root.iterdir(), key=lambda d: d.name.lower()) if d.is_dir() and (d / ".hg").is_dir()]
+    log(f"Discover hg ok count={len(items)}")
+    return HTTPStatus.OK, {"at": str(root), "items": items}
+
+
+def _hg_head_row(h: hg_metrics.HgRepo, c: hg_metrics.Commit, measured: hg_metrics.Commit) -> dict[str, Any]:
+    return {"rev": c.rev, "node": c.node, "branch": c.branch, "bookmarks": c.bookmarks, "date": c.date,
+            "closed": c.closes, "files": len(hg_metrics.manifest(h, c.rev)), "measured": c.rev == measured.rev}
+
+
+def _hg_preview_one(entry: dict[str, Any], log: logging.Logger) -> dict[str, Any]:
+    tmp = Path(tempfile.mkdtemp(prefix="lh2-hg-preview-"))
+    try:
+        h = hg_metrics.open_repo(entry["folder"], tmp / "work", log)
+        try:
+            pin_rev, pin_node = hg_metrics.tip(h)
+            if pin_rev < 0:
+                raise hg_metrics.HgError(f"{entry['name']} has no commits")
+            commits = hg_metrics.read_commits(h, f"0:{pin_rev}", 600)
+            sel = hg_metrics.select(h, commits, name=entry["name"], given_rev=entry["rev"],
+                                    given_heads=[n for n in entry["heads"].split(",") if n],
+                                    given_branch=entry["branch"])
+            heads = [_hg_head_row(h, c, sel.chosen) for c in sel.open_heads[:HG_MAX_HEADS_SHOWN]]
+            measured = next((r for r in heads if r["measured"]), None) or _hg_head_row(h, sel.chosen, sel.chosen)
+        finally:
+            hg_metrics.close_repo(h)
+    finally:
+        hg_metrics.remove_tree(tmp)
+    return {"pin": {"rev": pin_rev, "node": pin_node}, "commits": len(sel.history), "rule": sel.rule,
+            "heads": heads, "more_heads": max(0, len(sel.open_heads) - HG_MAX_HEADS_SHOWN), "measured": measured,
+            "chosen_by": sel.chosen_by, "needs_confirm": sel.chosen_by == "newest head", "warnings": sel.warnings}
+
+
+def hg_preview(fields: dict[str, list[str]], log: Callable[..., None], repos_dir: str) -> tuple[int, dict[str, Any]]:
+    """For each repository: every open head, the one that will be measured and why, as the run will choose it."""
+    if not hg_metrics.hg_available():
+        return HTTPStatus.BAD_REQUEST, {"error": HG_MISSING}
+    try:
+        entries = _hg_inputs(fields, Path(repos_dir))
+    except ValueError as exc:
+        return HTTPStatus.BAD_REQUEST, {"error": str(exc)[:500]}
+    quiet = logging.getLogger("hg-ui-preview")
+    rows = []
+    for entry in entries:
+        row: dict[str, Any] = {"name": entry["name"], "picked": entry["picked"]}
+        try:
+            row.update(_hg_preview_one(entry, quiet))
+            with _HG_LOCK:
+                _HG_PREVIEWED[_hg_key(entry)] = "" if row["needs_confirm"] else row["measured"]["node"]
+        except (hg_metrics.HgError, OSError, ValueError) as exc:
+            row["error"] = str(exc)[:300]
+        rows.append(row)
+    log(f"Preview hg repos={len(rows)} errors={sum(1 for r in rows if 'error' in r)} "
+        f"to_confirm={sum(1 for r in rows if r.get('needs_confirm'))}")
+    return HTTPStatus.OK, {"rows": rows}
+
+
+def hg_add_to_command(fields: dict[str, list[str]], command: list[str], *, resume: bool, repos_dir: str) -> str:
+    """Append the Mercurial options to the profiler command; "" when fine, else the error to show."""
+    if resume:
+        return ""  # the targets come from the run's repos.json
+    if not hg_metrics.hg_available():
+        return HG_MISSING
+    root = Path(repos_dir)
+    if not root.is_dir():
+        return HG_NO_FOLDER
+    try:
+        entries = _hg_inputs(fields, root)
+    except ValueError as exc:
+        return str(exc)
+    for entry in entries:
+        if entry["picked"]:
+            continue  # the user picked this head in the hg_preview: it is measured
+        with _HG_LOCK:
+            seen = _HG_PREVIEWED.get(_hg_key(entry))
+        if seen is None:
+            return f"{entry['name']}: press Show heads first to see which head will be measured."
+        if not seen:
+            return (f"{entry['name']}: the head to measure was chosen only for being the newest. Confirm it, or pick "
+                    "another head, under Show heads.")
+    for entry in entries:
+        folder = str(entry["folder"])
+        command.extend(["--hg-repo", folder])
+        for flag, value in (("--hg-branch", entry["branch"]), ("--hg-rev", entry["rev"]), ("--hg-heads", entry["heads"])):
+            if value:
+                command.extend([flag, f"{folder}={value}"])
+    return ""
+
+
+HG_CHOICE_HTML = """
+  <label class="choice"><input type="radio" name="mode" value="hg"> <strong>Mercurial (local)</strong><span class="small">Mercurial repositories in a folder on this computer. Read-only: read through a temporary view, never changed; nothing is downloaded.</span></label>"""
+
+HG_FIELDS_HTML = """
+  <div id="hg-fields" class="hidden">
+    <p class="notice"><strong>Repositories folder:</strong> put each repository (a folder with <code>.hg</code>) in <code>__HG_REPOS_DIR__</code> (default <code>./hg-repos</code>, or <code>DEFAULT_HG_REPOS_DIR</code>; read-only in Docker).</p>
+    <div class="inline-actions"><button type="button" id="hg-list" class="secondary">Load repositories</button><span class="small" id="hg-list-at"></span></div>
+    <div id="hg-browser" class="repo-picker hidden"></div>
+    <p class="notice"><strong>Mercurial:</strong> each repository becomes one row. Load repositories lists the folders with <code>.hg</code> in the repositories folder: Add puts one in the list below. The newest commit is pinned when the run starts. Commits are counted on every branch, merges and closed branches included (secret ones are left out); lines on one branch: of several open heads, the one with the <code>@</code> bookmark, then <code>main</code>, <code>master</code>, <code>trunk</code> or <code>default</code>, else the newest, which you must confirm. Largefiles and LFS files are never downloaded.</p>
+    <label class="field">Repository folders<span class="req">*</span></label>
+    <textarea name="hg_repos" id="hg-repos" placeholder="my-game&#10;my-tools"></textarea>
+    <p class="notice">One folder name per line, as in the repositories folder. Add them from the list above, or type them.</p>
+    <label class="field">Branch or bookmark <span class="small">(empty: <code>default</code>; with several repositories also <code>NAME=branch</code> lines)</span></label><input name="hg_branch" id="hg-branch" placeholder="default" autocomplete="off" spellcheck="false">
+    <label class="field">Commit <span class="small">(optional: a hash, revision number, tag or bookmark whose files are measured; one repository, or <code>NAME=commit</code> lines)</span></label><input name="hg_rev" id="hg-rev" autocomplete="off" spellcheck="false">
+    <label class="field">Saved heads <span class="small">(optional: the <code>heads</code> of an earlier run's <code>hg_source.json</code>, to repeat it exactly; one repository, or <code>NAME=hash,hash</code> lines)</span></label><textarea name="hg_heads" id="hg-heads" spellcheck="false"></textarea>
+    <div class="inline-actions"><button type="button" id="hg-preview" class="secondary">Show heads</button><span class="small" id="hg-preview-state"></span></div>
+    <div id="hg-preview-box"></div>
+    <textarea name="hg_picks" id="hg-picks" hidden></textarea>
+  </div>"""
+
+HG_SCRIPT = r"""<script>
+(function(){
+const $=s=>document.querySelector(s);
+const val=n=>(($('[name='+n+']')||{}).value||'').trim();
+let picks={};   // repository name -> full hash of the head the user picked
+let previewedKey=null, previewRows=[];
+function repos(){ return [...new Set(val('hg_repos').split(/\n+/).map(s=>s.trim().replace(/^[\\/]+|[\\/]+$/g,'')).filter(Boolean))]; }
+function pickLines(){ const names=repos(); return Object.entries(picks).filter(([n,v])=>v && names.includes(n)).map(([n,v])=>n+'='+v); }
+function syncPicks(){ $('#hg-picks').value=pickLines().join('\n'); }
+function key(){ return JSON.stringify([repos(), val('hg_branch'), val('hg_rev'), val('hg_heads'), pickLines()]); }
+function showState(){
+  const el=$('#hg-preview-state');
+  if (!repos().length) { el.textContent=''; return; }
+  const checked=previewedKey===key();
+  const open=checked && previewRows.some(r=>r.needs_confirm);
+  el.textContent = !checked ? 'Press Show heads to see which head of each repository will be measured.' : open ? 'Confirm the head marked below, or pick another.' : 'Heads checked.';
+  el.className='small '+(checked && !open ? 'success-text' : 'warning-text');
+}
+function addRepo(name){
+  const list=repos(); if (!list.includes(name)) list.push(name);
+  $('#hg-repos').value=list.join('\n'); showState(); preview();
+}
+async function listRepos(){
+  showFormError('');
+  const box=$('#hg-browser'); const button=$('#hg-list');
+  setButtonLoading(button, true, 'Load repositories');
+  box.innerHTML='<p class="picker-loading">Reading repositories from the repositories folder…</p>'; box.classList.remove('hidden');
+  try {
+    const payload=await postDiscover('/discover/hg', {});
+    $('#hg-list-at').textContent='In '+payload.at;
+    box.innerHTML='';
+    if (!payload.items.length) { const p=document.createElement('p'); p.className='picker-empty'; p.textContent='No folder with .hg in the repositories folder.'; box.appendChild(p); }
+    payload.items.forEach(item=>{
+      const row=document.createElement('div'); row.className='repo-option';
+      const name=document.createElement('span'); name.textContent=item.label; name.style.flex='1'; row.appendChild(name);
+      const b=document.createElement('button'); b.type='button'; b.className='secondary'; b.textContent='Add'; b.onclick=()=>addRepo(item.path); row.appendChild(b);
+      box.appendChild(row);
+    });
+  } catch (error) { box.classList.add('hidden'); showFormError(error.message); }
+  finally { setButtonLoading(button, false); }
+}
+function cell(tr, text, mono){ const td=document.createElement('td'); td.textContent=text; if (mono) td.style.fontFamily='var(--mono)'; tr.appendChild(td); return td; }
+function note(parent, text, cls){ parent.appendChild(Object.assign(document.createElement('div'), {className:'small '+(cls||''), textContent:text})); }
+function pick(name, node){ if (node) picks[name]=node; else delete picks[name]; syncPicks(); persistFormSettings(readFormSettings()); preview(); }
+function headName(h){ return h.branch+(h.bookmarks.length ? '  ['+h.bookmarks.join(', ')+']' : '')+(h.closed ? '  (closed)' : ''); }
+function renderPreview(rows){
+  const box=$('#hg-preview-box'); box.innerHTML='';
+  rows.forEach(row=>{
+    const card=document.createElement('div'); card.className='notice'; card.dataset.repo=row.name;
+    const title=document.createElement('strong'); title.textContent=row.name; card.appendChild(title);
+    if (row.error) { note(card, row.error, 'bad'); box.appendChild(card); return; }
+    note(card, row.commits.toLocaleString()+' commits counted ('+row.rule+'); newest commit r'+row.pin.rev+' '+row.pin.node.slice(0,12)+', pinned again when the run starts.');
+    const table=document.createElement('table');
+    const head=document.createElement('tr'); ['Measure','Branch [bookmarks]','Commit','Date (UTC)','Files'].forEach(t=>{ const th=document.createElement('th'); th.textContent=t; head.appendChild(th); });
+    table.appendChild(head);
+    const list=row.heads.some(h=>h.measured) ? row.heads : [row.measured, ...row.heads];
+    list.forEach(h=>{
+      const tr=document.createElement('tr'); if (h.measured) tr.className='measured';
+      const radioCell=document.createElement('td');
+      const radio=document.createElement('input'); radio.type='radio'; radio.name='hg-head-'+row.name; radio.value=h.node; radio.checked=h.measured;
+      radio.addEventListener('change', ()=>pick(row.name, h.node)); radioCell.appendChild(radio); tr.appendChild(radioCell);
+      cell(tr, headName(h));
+      cell(tr, 'r'+h.rev+' '+h.node.slice(0,12), true);
+      cell(tr, (h.date||'no date').replace('T',' ').slice(0,16));
+      cell(tr, h.files.toLocaleString());
+      table.appendChild(tr);
+    });
+    card.appendChild(table);
+    if (row.more_heads) note(card, row.more_heads+' more open heads are not listed.');
+    const why={'head given':'the head you picked or gave','commit given':'the commit you gave','only head':'the only open head of the branch','newest head':'only the newest of the open heads: no @, main, master, trunk or default bookmark marks one','newest closed head':'the newest head of a closed branch'}[row.chosen_by] || (/^bookmark .* given$/.test(row.chosen_by) ? 'the bookmark you gave, '+row.chosen_by.slice(9,-6) : /^bookmark /.test(row.chosen_by) ? 'the open head with the bookmark '+row.chosen_by.slice(9) : row.chosen_by);
+    note(card, 'Measured: r'+row.measured.rev+' '+row.measured.node.slice(0,12)+' ('+why+').', row.needs_confirm ? 'warning-text' : '');
+    (row.warnings||[]).forEach(w=>note(card, w, 'warning-text'));
+    const actions=document.createElement('div'); actions.className='inline-actions';
+    if (row.needs_confirm) {
+      const b=document.createElement('button'); b.type='button'; b.textContent='Confirm: measure this newest head'; b.className='secondary'; b.dataset.confirm=row.name;
+      b.onclick=()=>pick(row.name, row.measured.node); actions.appendChild(b);
+    }
+    if (row.picked) {
+      const b=document.createElement('button'); b.type='button'; b.textContent='Use the automatic choice'; b.className='secondary';
+      b.onclick=()=>pick(row.name, ''); actions.appendChild(b);
+    }
+    if (actions.children.length) card.appendChild(actions);
+    box.appendChild(card);
+  });
+}
+async function preview(){
+  showFormError('');
+  if (!repos().length) { $('#hg-preview-box').innerHTML=''; previewRows=[]; showState(); return false; }
+  const button=$('#hg-preview'); setButtonLoading(button, true, 'Show heads');
+  syncPicks();
+  const asked=key();
+  try {
+    const payload=await postDiscover('/preview/hg', {hg_repos:repos().join('\n'), hg_branch:val('hg_branch'), hg_rev:val('hg_rev'), hg_heads:val('hg_heads'), hg_picks:pickLines().join('\n')});
+    previewRows=payload.rows; renderPreview(previewRows);
+    previewedKey = previewRows.some(r=>r.error) ? null : asked;
+    return previewedKey!==null;
+  } catch (error) { previewedKey=null; previewRows=[]; $('#hg-preview-box').innerHTML=''; showFormError(error.message); return false; }
+  finally { setButtonLoading(button, false); showState(); }
+}
+window.hgReadSettings=function(data){
+  syncPicks();
+  const out={};
+  ['hg_repos','hg_branch','hg_rev','hg_heads','hg_picks'].forEach(n=>out[n]=data.get(n)||'');
+  return out;
+};
+window.hgRestoreSettings=function(settings){
+  ['hg_repos','hg_branch','hg_rev','hg_heads','hg_picks'].forEach(n=>{ const el=$('[name='+n+']'); if (el && settings[n]!=null) el.value=settings[n]; });
+  picks={};
+  (settings.hg_picks||'').split(/\n+/).filter(Boolean).forEach(line=>{ const i=line.lastIndexOf('='); if (i>0) picks[line.slice(0,i)]=line.slice(i+1); });
+  showState();
+};
+// The start is refused until the heads of exactly these inputs were shown, and no head is measured only for being
+// the newest without the user confirming it.
+window.hgValidate=function(errors){
+  if (!repos().length) { errors.push(['hg-repos','Load repositories and add some, or type repository folder names.']); return; }
+  if (previewedKey!==key()) {
+    errors.push(['hg-repos','Check which head of each repository will be measured (Show heads), then press Create output again.']);
+    preview(); return;
+  }
+  const open=previewRows.filter(r=>r.needs_confirm).map(r=>r.name);
+  if (open.length) errors.push(['hg-repos','Confirm the head measured in '+open.join(', ')+', or pick another (below).']);
+};
+document.addEventListener('DOMContentLoaded', ()=>{
+  $('#hg-list').addEventListener('click', listRepos);
+  $('#hg-preview').addEventListener('click', preview);
+  ['hg_repos','hg_branch','hg_rev','hg_heads'].forEach(n=>$('[name='+n+']').addEventListener('input', showState));
+});
+})();
+</script>"""
 
 
 def live_log_path() -> Path | None:
@@ -802,6 +1486,12 @@ def page() -> str:
   .warning-text{color:var(--warn);font-weight:500}
   .info-text{color:var(--muted);font-style:italic}
   [hidden]{display:none!important}
+  #p4-browser .repo-option,#hg-browser .repo-option{align-items:center;gap:8px}
+  #p4-browser button,#hg-browser button{margin-top:0}
+  #p4-preview-box input{min-height:36px}
+  #hg-preview-box table{margin-top:8px}
+  #hg-preview-box td,#hg-preview-box th{vertical-align:top}
+  #hg-preview-box .measured td{font-weight:600}
 </style></head><body><div id="toast-tray"></div>
 <header class="brand">
   <img src="/logo.svg" alt="LH2 AI Labs" class="brand-logo">
@@ -817,7 +1507,7 @@ __DOCKER_NOTICE__
 <div class="card"><strong>Where is the game project?</strong>
 <div class="choices">
   <label class="choice"><input type="radio" name="mode" value="plastic"> <strong>Plastic SCM (server)</strong><span class="small">Repositories on a Plastic SCM / Unity Version Control server. Read-only; needs <code>cm</code> on the machine running this UI (the Docker image has it on Intel/AMD computers).</span></label>
-  <label class="choice"><input type="radio" name="mode" value="svn" checked> <strong>Subversion (URL)</strong><span class="small">Repository URLs (http, https, svn, svn+ssh, file). Read-only; needs <code>svn</code> on the machine running this UI.</span></label>
+  <label class="choice"><input type="radio" name="mode" value="svn" checked> <strong>Subversion (URL)</strong><span class="small">Repository URLs (http, https, svn, svn+ssh, file). Read-only; needs <code>svn</code> on the machine running this UI.</span></label>__P4_CHOICE____HG_CHOICE__
 </div></div>
 <div class="card">
   <div id="svn-fields">
@@ -839,7 +1529,7 @@ __DOCKER_NOTICE__
     <p id="plastic-local-note" class="notice hidden"><strong>Local workspaces:</strong> put the updated workspaces in the workspaces folder (default <code>./plastic-workspaces</code>, or <code>DEFAULT_PLASTIC_WORKSPACES_DIR</code>), one folder per repository named after it. Nothing is downloaded or deleted; a repository with no folder fails. The folder is not compared with the server, so update it to the latest changeset first.</p>
     <div class="inline-actions"><button type="button" id="load-plastic-repos" class="secondary">Load repositories</button></div>
     <p class="notice"><strong>Plastic SCM:</strong> each repository becomes one row. Code is measured on the main branch, history on every branch. The password is never written to disk, logs or the archive, but <code>cm configure</code> briefly shows it on a local command line.</p>
-  </div>
+  </div>__P4_FIELDS____HG_FIELDS__
   <div id="manual-repos-wrap">
     <label class="field" id="manual-repos-label">Manual repository list</label>
     <textarea name="manual_repos" id="manual-repos" ></textarea>
@@ -879,9 +1569,11 @@ __DOCKER_NOTICE__
 </div>
 <p id="artifact-paths" class="paths hidden"></p>
 <div class="csv-scroll"><div id="csv-preview" class="notice">Loading summary…</div></div></div>
+__P4_SCRIPT__
+__HG_SCRIPT__
 <script>
 const FORM_STORAGE_KEY='game-ui-form-v1';
-const forms = {plastic:document.querySelector('#plastic-fields'), svn:document.querySelector('#svn-fields')};
+const forms = {plastic:document.querySelector('#plastic-fields'), svn:document.querySelector('#svn-fields'), p4:document.querySelector('#p4-fields'), hg:document.querySelector('#hg-fields')};
 let savedRepoChecks=new Set();
 function updateRepoPickerCopy(){
   const svn=document.querySelector('input[name=mode]:checked').value==='svn';
@@ -894,7 +1586,7 @@ function updateRepoPickerCopy(){
 }
 function choosePlasticSource(){ const el=document.querySelector('#plastic-tree-source'); const note=document.querySelector('#plastic-local-note'); if (el && note) note.classList.toggle('hidden', el.value!=='local'); }
 function chooseSvnSource(){ const el=document.querySelector('#svn-tree-source'); const note=document.querySelector('#svn-local-note'); if (el && note) note.classList.toggle('hidden', el.value!=='local'); }
-function choose(){ choosePlasticSource(); chooseSvnSource(); const mode=document.querySelector('input[name=mode]:checked').value; Object.entries(forms).forEach(([k,e])=>e.classList.toggle('hidden', k!==mode)); updateRepoPickerCopy(); }
+function choose(){ choosePlasticSource(); chooseSvnSource(); const mode=document.querySelector('input[name=mode]:checked').value; Object.entries(forms).forEach(([k,e])=>e.classList.toggle('hidden', k!==mode)); document.querySelector('#manual-repos-wrap').classList.toggle('hidden', mode==='p4' || mode==='hg'); updateRepoPickerCopy(); }
 function changeMode(){ savedRepoChecks=new Set(); document.querySelector('#repo-picker').innerHTML=''; document.querySelector('#repo-picker-wrap').classList.add('hidden'); choose(); }
 function getSelectedRepos(){ return [...document.querySelectorAll('input[name="selected_repos"]:checked')].map(el=>el.value); }
 function getManualRepos(){
@@ -1024,6 +1716,8 @@ function validateForm(){
     if (!data.plastic_server.trim()) errors.push(['plastic-server','Enter the Plastic server (host:port or org@cloud).']);
     if (!getSelectedRepos().length && !getManualRepos().length) errors.push(['manual-repos','Load repositories and select some, or type repository names.']);
   }
+  if (data.mode==='p4' && !isResume && window.p4Validate) p4Validate(errors);
+  if (data.mode==='hg' && !isResume && window.hgValidate) hgValidate(errors);
   if (!errors.length) return true;
   showFormError(errors[0][1]);
   errors.forEach(([name])=>markInvalid(name));
@@ -1045,6 +1739,8 @@ function readFormSettings(){
     resume_run_dir:data.get('resume_run_dir')||'',
     selected_repos:getSelectedRepos().join('\\n'),
     manual_repos:getManualRepos().join('\\n'),
+    ...(window.p4ReadSettings ? p4ReadSettings(data) : {}),
+    ...(window.hgReadSettings ? hgReadSettings(data) : {}),
   };
 }
 function restoreFormSettings(settings){
@@ -1061,6 +1757,8 @@ function restoreFormSettings(settings){
   setValue('workers', settings.workers||'4');
   setValue('manual_repos', settings.manual_repos||'');
   savedRepoChecks=new Set((settings.selected_repos||'').split(/\\n+/).filter(Boolean));
+  if (window.p4RestoreSettings) p4RestoreSettings(settings);
+  if (window.hgRestoreSettings) hgRestoreSettings(settings);
   choose();
   if (settings.resume_run_dir) {
     const resumeSelect=document.querySelector('#resume-run-dir');
@@ -1312,7 +2010,10 @@ restoreFormSettings(loadStoredFormSettings());
 choose();
 loadResumableRuns();
 setInterval(refresh,1200); refresh();
-</script></main></body></html>""".replace("__CSRF_TOKEN__", CSRF_TOKEN).replace(
+</script></main></body></html>""".replace("__P4_CHOICE__", P4_CHOICE_HTML).replace("__P4_FIELDS__", P4_FIELDS_HTML).replace(
+        "__P4_SCRIPT__", P4_SCRIPT).replace("__HG_CHOICE__", HG_CHOICE_HTML).replace(
+        "__HG_FIELDS__", HG_FIELDS_HTML.replace("__HG_REPOS_DIR__", html.escape(hg_repos_dir()))).replace(
+        "__HG_SCRIPT__", HG_SCRIPT).replace("__CSRF_TOKEN__", CSRF_TOKEN).replace(
         "__DOCKER_NOTICE__", docker_notice
     )
 
@@ -1533,6 +2234,10 @@ class Handler(BaseHTTPRequestHandler):
             "/open-output",
             "/discover/plastic",
             "/discover/svn",
+            "/discover/p4",
+            "/preview/p4",
+            "/discover/hg",
+            "/preview/hg",
         }:
             self.respond(HTTPStatus.NOT_FOUND, "text/plain", "Not found")
             return
@@ -1569,6 +2274,14 @@ class Handler(BaseHTTPRequestHandler):
                 return
             result = open_output_folder(output_dir)
             self.respond(HTTPStatus.OK, "application/json", json.dumps(result))
+            return
+        if path in ("/discover/p4", "/preview/p4"):
+            status, payload = (p4_discover if path == "/discover/p4" else p4_preview)(fields, ui_log)
+            self.respond(status, "application/json", json.dumps(payload))
+            return
+        if path in ("/discover/hg", "/preview/hg"):
+            status, payload = (hg_discover if path == "/discover/hg" else hg_preview)(fields, ui_log, hg_repos_dir())
+            self.respond(status, "application/json", json.dumps(payload))
             return
         if path == "/discover/svn":
             try:
@@ -1732,8 +2445,19 @@ class Handler(BaseHTTPRequestHandler):
             secret = fields.get("plastic_password", [""])[0].strip()
             if secret:
                 env_overrides["PLASTIC_PASSWORD"] = secret
+        elif mode == "p4":
+            error = p4_add_to_command(fields, command, env_overrides, resume=bool(resume_run_dir),
+                                         workspaces_dir=p4_default_workspaces_dir(is_docker_mode(), ROOT))
+            if error:
+                self.respond(HTTPStatus.BAD_REQUEST, "text/plain", error)
+                return
+        elif mode == "hg":
+            error = hg_add_to_command(fields, command, resume=bool(resume_run_dir), repos_dir=hg_repos_dir())
+            if error:
+                self.respond(HTTPStatus.BAD_REQUEST, "text/plain", error)
+                return
         else:
-            self.respond(HTTPStatus.BAD_REQUEST, "text/plain", "Choose Subversion or Plastic SCM.")
+            self.respond(HTTPStatus.BAD_REQUEST, "text/plain", "Choose Subversion, Plastic SCM, Perforce or Mercurial.")
             return
 
         # Atomically claim the single run slot: check *and* set running under one

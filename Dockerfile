@@ -44,18 +44,49 @@ RUN set -eux; \
       echo "no Plastic client for this architecture; the Plastic mode is unavailable in this image"; \
     fi
 
+# Perforce command-line client (`p4`), used by the "Perforce (server)" mode, for amd64 and arm64. Pinned to r25.2 and
+# checked against its known SHA-256: Perforce publishes these files at a fixed address, so a changed checksum means
+# the file there was replaced.
+ARG P4_VERSION=r25.2
+ARG P4_SHA256_AMD64=8fdaee81e28b5a46e0c241acd97ddeceea388af374cadd57221c2e01b4cb0489
+ARG P4_SHA256_ARM64=b533066632ba80a7a39699d698b89e114af86805c4f3a6c6b40242c5afabdbe3
+RUN set -eux; \
+    case "$(dpkg --print-architecture)" in \
+      amd64) P4_ARCH=linux26x86_64; P4_SHA256="${P4_SHA256_AMD64}" ;; \
+      arm64) P4_ARCH=linux26aarch64; P4_SHA256="${P4_SHA256_ARM64}" ;; \
+      *) echo "no Perforce client for $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac; \
+    for attempt in 1 2 3; do \
+      curl -fsSL "https://cdist2.perforce.com/perforce/${P4_VERSION}/bin.${P4_ARCH}/p4" -o /usr/local/bin/p4 && break \
+        || ([ $attempt -eq 3 ] && exit 1); \
+      sleep 2; \
+    done; \
+    if ! echo "${P4_SHA256}  /usr/local/bin/p4" | sha256sum -c -; then \
+      echo "ERROR: the downloaded Perforce ${P4_VERSION} client (bin.${P4_ARCH}/p4) does not match its pinned SHA-256." \
+           "Perforce may have replaced the file on cdist2.perforce.com. Do not use it unchecked: verify the new file" \
+           "with Perforce, then update the P4_SHA256_AMD64 / P4_SHA256_ARM64 build args." >&2; \
+      exit 1; \
+    fi; \
+    chmod +x /usr/local/bin/p4; \
+    p4 -V | tail -1
+
 WORKDIR /app
 
-COPY requirements.txt .
+COPY requirements.txt requirements-hg.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
+# Mercurial, for the "Mercurial (local)" mode: the pinned release, every file checked against its SHA-256.
+RUN pip install --no-cache-dir --require-hashes -r requirements-hg.txt && python -c "import mercurial.util"
 
 COPY game_profiler.py game_ui.py game_metrics.py game_sources.py ai_evidence.py svn_metrics.py plastic_metrics.py progress.py summary_xlsx.py LH2-DataLabs.svg ./
+COPY p4_metrics.py hg_metrics.py ./
 
-RUN mkdir -p /app/outputs/raw-extracts /data/svn-workingcopies /data/plastic-workspaces
+RUN mkdir -p /app/outputs/raw-extracts /data/svn-workingcopies /data/plastic-workspaces /data/p4-workspaces /data/hg-repos
 
 ENV EXTRACT_UI_DOCKER=1 \
     DEFAULT_SVN_WORKINGCOPIES_DIR=/data/svn-workingcopies \
     DEFAULT_PLASTIC_WORKSPACES_DIR=/data/plastic-workspaces \
+    DEFAULT_P4_WORKSPACES_DIR=/data/p4-workspaces \
+    DEFAULT_HG_REPOS_DIR=/data/hg-repos \
     HOST_OUTPUT_HINT=./outputs/raw-extracts \
     PYTHONUNBUFFERED=1
 
