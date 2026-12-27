@@ -146,7 +146,7 @@ if ! have_hg; then
   have_hg || echo "note: Mercurial could not be installed (offline, or pypi.org blocked), so Mercurial repositories cannot be read. The page opens anyway; re-run to retry."
 fi
 
-# cm (Plastic): Unity's installer is large and needs admin rights, so ask first.
+# cm (Plastic): Unity's installer is large and needs admin rights, so ask first
 fetch_cm() {
   local ver=11.0.16.10371 dir rc=0
   dir=$(mktemp -d)
