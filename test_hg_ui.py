@@ -18,7 +18,6 @@ from pathlib import Path
 from unittest import mock
 
 import game_ui as ui
-import hg_ui
 import test_hg_metrics as t
 
 NODE_A, NODE_B = "a" * 40, "b" * 40
@@ -35,24 +34,24 @@ class CommandTests(unittest.TestCase):
         for name in ("game", "tools"):
             (self.root / name / ".hg").mkdir(parents=True)
         (self.root / "plain").mkdir()
-        hg_ui._PREVIEWED.clear()
-        self.have = mock.patch.object(hg_ui.hg_metrics, "hg_available", return_value=True)
+        ui._HG_PREVIEWED.clear()
+        self.have = mock.patch.object(ui.hg_metrics, "hg_available", return_value=True)
         self.have.start()
 
     def tearDown(self) -> None:
         self.have.stop()
-        hg_ui._PREVIEWED.clear()
+        ui._HG_PREVIEWED.clear()
         self._tmp.cleanup()
 
     def folder(self, name: str) -> str:
         return str((self.root / name).resolve())
 
     def seen(self, name: str, node: str, branch: str = "", rev: str = "", heads: str = "") -> None:
-        hg_ui._PREVIEWED[(self.folder(name), branch, rev, heads)] = node
+        ui._HG_PREVIEWED[(self.folder(name), branch, rev, heads)] = node
 
     def build(self, resume: bool = False, **values: str) -> tuple[str, list[str]]:
         command = ["profiler"]
-        error = hg_ui.add_to_command(form(**values), command, resume=resume, repos_dir=str(self.root))
+        error = ui.hg_add_to_command(form(**values), command, resume=resume, repos_dir=str(self.root))
         return error, command[1:]
 
     def test_command(self) -> None:
@@ -85,14 +84,14 @@ class CommandTests(unittest.TestCase):
                        dict(hg_repos="game\ntools", hg_rev="5"), dict(hg_repos="game", hg_heads="abc123"),
                        dict(hg_repos="game", hg_branch="other=x"), dict(hg_repos="game", hg_picks="game=12ab")):
             self.assertNotEqual(self.build(**values)[0], "", values)
-        with mock.patch.object(hg_ui.hg_metrics, "hg_available", return_value=False):
+        with mock.patch.object(ui.hg_metrics, "hg_available", return_value=False):
             self.assertIn("Mercurial is missing", self.build(hg_repos="game")[0])
-        self.assertIn("Repositories folder not found", hg_ui.add_to_command(
+        self.assertIn("Repositories folder not found", ui.hg_add_to_command(
             form(hg_repos="game"), [], resume=False, repos_dir=str(self.root / "none")))
 
     def test_settings_and_page(self) -> None:
         settings = ui.extract_form_settings(form(mode="hg", hg_repos="game", hg_branch="main", hg_picks=f"game={NODE_A}"))
-        self.assertEqual({k: settings[k] for k in hg_ui.SETTINGS},
+        self.assertEqual({k: settings[k] for k in ui.HG_SETTINGS},
                          {"hg_repos": "game", "hg_branch": "main", "hg_rev": "", "hg_heads": "", "hg_picks": f"game={NODE_A}"})
         html = ui.page()
         for part in ('value="hg"', 'id="hg-fields"', "Show heads", "window.hgValidate", "/preview/hg"):
@@ -140,7 +139,7 @@ class UiWithRepositoriesTests(unittest.TestCase):
                                                         "EXTRACT_COMMIT_DETAIL_LIMIT": "0"}))
         for p in cls.patches:
             p.start()
-        hg_ui._PREVIEWED.clear()
+        ui._HG_PREVIEWED.clear()
         cls.port = _free_port()
         cls.http = ui.LocalHTTPServer(("127.0.0.1", cls.port), ui.Handler)
         threading.Thread(target=cls.http.serve_forever, daemon=True).start()
@@ -151,7 +150,7 @@ class UiWithRepositoriesTests(unittest.TestCase):
         cls.http.server_close()
         for p in cls.patches:
             p.stop()
-        hg_ui._PREVIEWED.clear()
+        ui._HG_PREVIEWED.clear()
         cls._tmp.cleanup()
 
     def post(self, path: str, **data: str) -> tuple[int, str]:

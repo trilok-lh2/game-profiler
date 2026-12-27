@@ -17,7 +17,6 @@ from pathlib import Path
 from unittest import mock
 
 import game_ui as ui
-import p4_ui
 import test_p4_metrics as t
 
 SECRET = "UI-Secret-Pass-77"
@@ -30,7 +29,7 @@ def form(**values: str) -> dict[str, list[str]]:
 class CommandTests(unittest.TestCase):
     def build(self, resume: bool = False, workspaces_dir: str = "/nowhere", **values: str) -> tuple[str, list[str], dict]:
         command, env = ["profiler"], {}
-        error = p4_ui.add_to_command(form(**values), command, env, resume=resume, workspaces_dir=workspaces_dir)
+        error = ui.p4_add_to_command(form(**values), command, env, resume=resume, workspaces_dir=workspaces_dir)
         return error, command[1:], env
 
     def test_command_and_password(self) -> None:
@@ -75,8 +74,8 @@ class CommandTests(unittest.TestCase):
         settings = ui.extract_form_settings(fields)
         self.assertNotIn(SECRET, json.dumps(settings))
         self.assertEqual(settings["p4_port"], "h:1666")
-        self.assertNotIn(p4_ui.PASSWORD_FIELD, ui.safe_form_settings_for_logs({**settings, "p4_password": SECRET}))
-        self.assertNotIn("p4_password", p4_ui.SETTINGS)
+        self.assertNotIn(ui.P4_PASSWORD_FIELD, ui.safe_form_settings_for_logs({**settings, "p4_password": SECRET}))
+        self.assertNotIn("p4_password", ui.P4_SETTINGS)
 
     def test_page_has_the_perforce_mode(self) -> None:
         html = ui.page()

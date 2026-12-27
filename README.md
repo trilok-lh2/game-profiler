@@ -282,11 +282,10 @@ Known limits:
 | File | Purpose |
 | --- | --- |
 | `game_profiler.py` | Command line, runs, resume, output |
-| `game_ui.py` | Browser UI |
+| `game_ui.py` | Browser UI, with the forms for all four systems (SVN, Plastic, Perforce, Mercurial) |
 | `game_sources.py` | Reads one project at a pinned revision |
 | `svn_metrics.py`, `plastic_metrics.py`, `p4_metrics.py` | The `svn`, `cm` and `p4` commands |
-| `p4_ui.py` | The Perforce part of the browser UI |
-| `hg_metrics.py`, `hg_ui.py` | Mercurial: the reading commands, their allowlist and the temporary view; its part of the browser UI |
+| `hg_metrics.py` | Mercurial: the reading commands, their allowlist and the temporary view |
 | `requirements-hg.txt` | The pinned Mercurial, with the SHA-256 of every file |
 | `game_metrics.py` | Line counts and their buckets, contributors and period |
 | `ai_evidence.py` | Rules that look for AI-written code |
