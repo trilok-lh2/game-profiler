@@ -674,9 +674,8 @@ def _form_lines(text: str) -> list[str]:
 # ── Perforce ────────────────────────────────────────────────────────────────
 # The Perforce mode of the browser UI: its form, its browser script and its server handlers.
 #
-# The password reaches the server
-# only in the request that needs it (browse, history preview, start); it is given to ``p4`` in the environment, never
-# saved in the form settings, the UI state, the browser's storage or a log line.
+# The password reaches the server only in the request that needs it (browse, history preview, start); it is given
+# to ``p4`` in the environment, never saved in the form settings, the UI state, the browser's storage or a log line.
 
 P4_PASSWORD_FIELD = "p4_password"
 P4_TREE_SOURCES = ("download", "full", "local")
@@ -792,7 +791,7 @@ def p4_add_to_command(fields: dict[str, list[str]], command: list[str], env: dic
     port, user = _form_text(fields, "p4_port"), _form_text(fields, "p4_user")
     paths = _form_lines(fields.get("p4_paths", [""])[0])
     if not (port and user and paths):
-        return "Enter the Perforce server and user, and add at least one depot path or stream."
+        return "Enter the Perforce server and user, and choose at least one depot path or stream."
     try:
         normalized = [p4_metrics.normalize_depot_path(p) for p in paths]
         histories = _p4_histories(fields.get("p4_history", [""])[0])
@@ -818,8 +817,8 @@ def p4_add_to_command(fields: dict[str, list[str]], command: list[str], env: dic
     elif source == "local":
         root = Path(workspaces_dir)
         if not root.is_dir():
-            return (f"Workspaces folder not found: {workspaces_dir}. Put your synced workspace there "
-                    "(./p4-workspaces, or set DEFAULT_P4_WORKSPACES_DIR), or choose to download.")
+            return ("Workspaces folder not found. Put your synced Perforce workspaces in ./p4-workspaces "
+                    "(or set DEFAULT_P4_WORKSPACES_DIR), or choose to download from the server.")
         sub = _form_text(fields, "p4_local_dir").strip("/\\")
         if sub:
             if len(normalized) != 1:
@@ -839,20 +838,11 @@ P4_CHOICE_HTML = """
   <label class="choice"><input type="radio" name="mode" value="p4"> <strong>Perforce (server)</strong><span class="small">Depot paths and streams on a Perforce (Helix Core) server. Read-only; needs <code>p4</code> on the machine running this UI (the Docker image has it).</span></label>"""
 
 P4_FIELDS_HTML = """
-  <style>#p4-browser .repo-option{align-items:center;gap:8px}#p4-browser button{margin-top:0}#p4-preview-box input{min-height:36px}</style>
   <div id="p4-fields" class="hidden">
-    <label class="field">Server (P4PORT)<span class="req">*</span></label><input name="p4_port" id="p4-port" placeholder="ssl:perforce.example.com:1666" autocomplete="off" spellcheck="false">
+    <label class="field">Server<span class="req">*</span> <span class="small">(P4PORT)</span></label><input name="p4_port" id="p4-port" placeholder="ssl:perforce.example.com:1666" autocomplete="off" spellcheck="false">
     <label class="field">User<span class="req">*</span></label><input name="p4_user" id="p4-user" autocomplete="off" spellcheck="false">
-    <label class="field">Password <span class="small">(held in memory for this run only; given to p4 in its environment and turned into a ticket; never saved or logged)</span></label><input name="p4_password" id="p4-password" type="password" autocomplete="off" spellcheck="false">
+    <label class="field">Password <span class="small">(held in memory for this run only; given to p4 in its environment)</span></label><input name="p4_password" id="p4-password" type="password" autocomplete="off" spellcheck="false">
     <label class="field">SSL fingerprint <span class="small">(only for an <code>ssl:</code> server: the fingerprint your Perforce admin confirmed; it is never accepted automatically)</span></label><input name="p4_fingerprint" id="p4-fingerprint" autocomplete="off" spellcheck="false">
-    <div class="inline-actions"><button type="button" id="p4-browse-root" class="secondary">List depots and streams</button><span class="small" id="p4-browse-at"></span></div>
-    <div id="p4-browser" class="repo-picker hidden"></div>
-    <label class="field">Depot paths or streams to measure<span class="req">*</span> <span class="small">(one per line; Add from the list above or type them)</span></label>
-    <textarea name="p4_paths" id="p4-paths" placeholder="//depot/Game/Main&#10;//GameStreams/main"></textarea>
-    <div class="inline-actions"><button type="button" id="p4-preview" class="secondary">Show history paths</button><span class="small" id="p4-preview-state"></span></div>
-    <div id="p4-preview-box"></div>
-    <textarea name="p4_history" id="p4-history" hidden></textarea>
-    <label class="field">Changelist <span class="small">(empty: the newest submitted one when the run starts; files and history both stop there)</span></label><input name="p4_changelist" id="p4-changelist" type="number" min="1" autocomplete="off">
     <label class="field">Where do the files come from?</label>
     <select name="p4_tree_source" id="p4-tree-source"><option value="download">Download the changelist: code and the files the rules read (binary assets stay empty placeholders)</option><option value="full">Download every file of the changelist, binary assets included</option><option value="local">Use a workspace I already synced on this computer</option></select>
     <div id="p4-local-fields" class="hidden">
@@ -860,8 +850,17 @@ P4_FIELDS_HTML = """
       <label class="field">Folder inside the workspaces folder <span class="small">(empty: found as <code>&lt;path under the depot&gt;</code> or <code>&lt;depot&gt;/&lt;path&gt;</code>; one depot path only when given)</span></label><input name="p4_local_dir" id="p4-local-dir" placeholder="studio-ws" autocomplete="off" spellcheck="false">
       <label class="field">Workspace name <span class="small">(recommended: every file's revision is compared with the changelist; without it only names and sizes are)</span></label><input name="p4_workspace" id="p4-workspace" autocomplete="off" spellcheck="false">
     </div>
+    <div class="inline-actions"><button type="button" id="p4-browse-root" class="secondary">Load depots and streams</button><span class="small" id="p4-browse-at"></span></div>
+    <div id="p4-browser" class="repo-picker hidden"></div>
+    <p class="notice"><strong>Perforce:</strong> each path becomes one row. Load depots and streams lists the depots, streams and folders: Open goes into one, Add puts it in the list below. Lines are counted on that path (one branch or stream) at the pinned changelist; commits on its history path, which Show history paths shows before the run and you can change. Nothing on the server is changed: only reading commands run, and a download goes through a temporary client that is deleted at the end. Reading file lists and line counts of the history has its own time limit (<code>P4_DETAIL_TIMEOUT</code>); what does not fit is left out with a warning. The password is never written to disk, logs or the archive: <code>p4 login -p</code> turns it into a ticket for the run only.</p>
+    <label class="field">Depot paths or streams<span class="req">*</span></label>
+    <textarea name="p4_paths" id="p4-paths" placeholder="//depot/Game/Main&#10;//GameStreams/main"></textarea>
+    <p class="notice">One depot path or stream per line. Add them from the list above, or type them.</p>
+    <div class="inline-actions"><button type="button" id="p4-preview" class="secondary">Show history paths</button><span class="small" id="p4-preview-state"></span></div>
+    <div id="p4-preview-box"></div>
+    <textarea name="p4_history" id="p4-history" hidden></textarea>
+    <label class="field">Changelist <span class="small">(empty: the newest submitted one when the run starts; files and history both stop there)</span></label><input name="p4_changelist" id="p4-changelist" type="number" min="1" autocomplete="off">
     <label class="field">Temporary client name prefix <span class="small">(optional, for servers whose triggers require a name pattern; the client is <code>&lt;prefix&gt;lh2-profiler-&lt;random&gt;</code> and is deleted at the end)</span></label><input name="p4_client_prefix" id="p4-client-prefix" autocomplete="off" spellcheck="false">
-    <p class="notice"><strong>Perforce:</strong> each path becomes one row. Lines are counted on that path (one branch or stream) at the pinned changelist; commits on its history path, shown above before the run, which you can change. Nothing on the server is changed: only reading commands run, and a download goes through a temporary client that is deleted at the end. Reading file lists and line counts of the history has its own time limit (<code>P4_DETAIL_TIMEOUT</code>); what does not fit is left out with a warning.</p>
   </div>"""
 
 P4_SCRIPT = r"""<script>
@@ -888,8 +887,8 @@ function addPath(path){
 async function browse(where){
   showFormError('');
   const box=$('#p4-browser'); const button=$('#p4-browse-root');
-  setButtonLoading(button, true, 'List depots and streams');
-  box.innerHTML='<p class="picker-loading">Reading the server…</p>'; box.classList.remove('hidden');
+  setButtonLoading(button, true, 'Load depots and streams');
+  box.innerHTML='<p class="picker-loading">Reading depots and streams from the Perforce server…</p>'; box.classList.remove('hidden');
   try {
     const payload=await postDiscover('/discover/p4', {...conn(), p4_browse:where||''});
     $('#p4-browse-at').textContent=payload.at ? 'In '+payload.at : 'Depots';
@@ -965,7 +964,7 @@ window.p4RestoreSettings=function(settings){
 window.p4Validate=function(errors){
   if (!val('p4_port')) errors.push(['p4-port','Enter the Perforce server (P4PORT).']);
   if (!val('p4_user')) errors.push(['p4-user','Enter the Perforce user.']);
-  if (!paths().length) errors.push(['p4-paths','Add at least one depot path or stream.']);
+  if (!paths().length) errors.push(['p4-paths','Load depots and streams and add some, or type depot paths.']);
   else if (previewedKey!==key()) {
     errors.push(['p4-paths','Check where commits are counted from (below), then press Create output again.']);
     if (val('p4_port') && val('p4_user')) preview();
@@ -986,16 +985,17 @@ document.addEventListener('DOMContentLoaded', ()=>{
 # ── Mercurial ───────────────────────────────────────────────────────────────
 # The Mercurial mode of the browser UI: its form, its browser script and its server handlers.
 #
-# The repositories are folders in the
-# repositories folder (``./hg-repos``, ``DEFAULT_HG_REPOS_DIR``; read-only in Docker). Before a run the UI shows every
-# open head of each repository and the one that will be measured; the user can pick another. A head chosen only for
-# being the newest has to be confirmed (or another picked) before the run starts: the server checks that too.
+# The repositories are folders in the repositories folder (``./hg-repos``, ``DEFAULT_HG_REPOS_DIR``; read-only in
+# Docker). Before a run the UI shows every open head of each repository and the one that will be measured; the user
+# can pick another. A head chosen only for being the newest has to be confirmed (or another picked) before the run
+# starts: the server checks that too.
 
 # Form fields kept between visits (in the browser and in the UI state).
 HG_SETTINGS = ("hg_repos", "hg_branch", "hg_rev", "hg_heads", "hg_picks")
 HG_MAX_HEADS_SHOWN = 50  # open heads listed (with a file count each) per repository
 HG_MISSING = ("Mercurial is missing. Close the profiler and start it with run.bat, run.sh or run.command, which set it up "
            "(or: python -m pip install --require-hashes -r requirements-hg.txt).")
+HG_NO_FOLDER = "Repositories folder not found. Put your Mercurial repositories in ./hg-repos (or set DEFAULT_HG_REPOS_DIR)."
 
 # What the last hg_preview showed for each set of inputs: (folder, branch, rev, heads) -> measured node, or "" when that
 # head was chosen only for being the newest (it must be confirmed by picking it).
@@ -1094,8 +1094,7 @@ def hg_discover(fields: dict[str, list[str]], log: Callable[..., None], repos_di
     """The Mercurial repositories in the repositories folder: each sub-folder with a ``.hg`` folder."""
     root = Path(repos_dir)
     if not root.is_dir():
-        return HTTPStatus.BAD_REQUEST, {"error": f"Repositories folder not found: {repos_dir}. Put your repositories "
-                                        "there (./hg-repos, or set DEFAULT_HG_REPOS_DIR)."}
+        return HTTPStatus.BAD_REQUEST, {"error": HG_NO_FOLDER}
     items = [{"path": d.name, "label": d.name, "add": True}
              for d in sorted(root.iterdir(), key=lambda d: d.name.lower()) if d.is_dir() and (d / ".hg").is_dir()]
     log(f"Discover hg ok count={len(items)}")
@@ -1162,7 +1161,7 @@ def hg_add_to_command(fields: dict[str, list[str]], command: list[str], *, resum
         return HG_MISSING
     root = Path(repos_dir)
     if not root.is_dir():
-        return f"Repositories folder not found: {repos_dir}. Put your repositories there (./hg-repos, or set DEFAULT_HG_REPOS_DIR)."
+        return HG_NO_FOLDER
     try:
         entries = _hg_inputs(fields, root)
     except ValueError as exc:
@@ -1190,20 +1189,20 @@ HG_CHOICE_HTML = """
   <label class="choice"><input type="radio" name="mode" value="hg"> <strong>Mercurial (local)</strong><span class="small">Mercurial repositories in a folder on this computer. Read-only: read through a temporary view, never changed; nothing is downloaded.</span></label>"""
 
 HG_FIELDS_HTML = """
-  <style>#hg-browser .repo-option{align-items:center;gap:8px}#hg-browser button{margin-top:0}#hg-preview-box table{margin-top:8px}#hg-preview-box td,#hg-preview-box th{vertical-align:top}#hg-preview-box .measured td{font-weight:600}</style>
   <div id="hg-fields" class="hidden">
     <p class="notice"><strong>Repositories folder:</strong> put each repository (a folder with <code>.hg</code>) in <code>__HG_REPOS_DIR__</code> (default <code>./hg-repos</code>, or <code>DEFAULT_HG_REPOS_DIR</code>; read-only in Docker).</p>
-    <div class="inline-actions"><button type="button" id="hg-list" class="secondary">List repositories</button><span class="small" id="hg-list-at"></span></div>
+    <div class="inline-actions"><button type="button" id="hg-list" class="secondary">Load repositories</button><span class="small" id="hg-list-at"></span></div>
     <div id="hg-browser" class="repo-picker hidden"></div>
-    <label class="field">Repositories to measure<span class="req">*</span> <span class="small">(folder names, one per line; Add from the list above or type them)</span></label>
+    <p class="notice"><strong>Mercurial:</strong> each repository becomes one row. Load repositories lists the folders with <code>.hg</code> in the repositories folder: Add puts one in the list below. The newest commit is pinned when the run starts. Commits are counted on every branch, merges and closed branches included (secret ones are left out); lines on one branch: of several open heads, the one with the <code>@</code> bookmark, then <code>main</code>, <code>master</code>, <code>trunk</code> or <code>default</code>, else the newest, which you must confirm. Largefiles and LFS files are never downloaded.</p>
+    <label class="field">Repository folders<span class="req">*</span></label>
     <textarea name="hg_repos" id="hg-repos" placeholder="my-game&#10;my-tools"></textarea>
+    <p class="notice">One folder name per line, as in the repositories folder. Add them from the list above, or type them.</p>
     <label class="field">Branch or bookmark <span class="small">(empty: <code>default</code>; with several repositories also <code>NAME=branch</code> lines)</span></label><input name="hg_branch" id="hg-branch" placeholder="default" autocomplete="off" spellcheck="false">
     <label class="field">Commit <span class="small">(optional: a hash, revision number, tag or bookmark whose files are measured; one repository, or <code>NAME=commit</code> lines)</span></label><input name="hg_rev" id="hg-rev" autocomplete="off" spellcheck="false">
     <label class="field">Saved heads <span class="small">(optional: the <code>heads</code> of an earlier run's <code>hg_source.json</code>, to repeat it exactly; one repository, or <code>NAME=hash,hash</code> lines)</span></label><textarea name="hg_heads" id="hg-heads" spellcheck="false"></textarea>
     <div class="inline-actions"><button type="button" id="hg-preview" class="secondary">Show heads</button><span class="small" id="hg-preview-state"></span></div>
     <div id="hg-preview-box"></div>
     <textarea name="hg_picks" id="hg-picks" hidden></textarea>
-    <p class="notice"><strong>Mercurial:</strong> each repository becomes one row. The newest commit is pinned when the run starts. Commits are counted on every branch, merges and closed branches included (secret ones are left out); lines on one branch: of several open heads, the one with the <code>@</code> bookmark, then <code>main</code>, <code>master</code>, <code>trunk</code> or <code>default</code>, else the newest, which you must confirm. Largefiles and LFS files are never downloaded.</p>
   </div>"""
 
 HG_SCRIPT = r"""<script>
@@ -1231,8 +1230,8 @@ function addRepo(name){
 async function listRepos(){
   showFormError('');
   const box=$('#hg-browser'); const button=$('#hg-list');
-  setButtonLoading(button, true, 'List repositories');
-  box.innerHTML='<p class="picker-loading">Reading the repositories folder…</p>'; box.classList.remove('hidden');
+  setButtonLoading(button, true, 'Load repositories');
+  box.innerHTML='<p class="picker-loading">Reading repositories from the repositories folder…</p>'; box.classList.remove('hidden');
   try {
     const payload=await postDiscover('/discover/hg', {});
     $('#hg-list-at').textContent='In '+payload.at;
@@ -1320,7 +1319,7 @@ window.hgRestoreSettings=function(settings){
 // The start is refused until the heads of exactly these inputs were shown, and no head is measured only for being
 // the newest without the user confirming it.
 window.hgValidate=function(errors){
-  if (!repos().length) { errors.push(['hg-repos','Choose at least one repository.']); return; }
+  if (!repos().length) { errors.push(['hg-repos','Load repositories and add some, or type repository folder names.']); return; }
   if (previewedKey!==key()) {
     errors.push(['hg-repos','Check which head of each repository will be measured (Show heads), then press Create output again.']);
     preview(); return;
@@ -1487,6 +1486,12 @@ def page() -> str:
   .warning-text{color:var(--warn);font-weight:500}
   .info-text{color:var(--muted);font-style:italic}
   [hidden]{display:none!important}
+  #p4-browser .repo-option,#hg-browser .repo-option{align-items:center;gap:8px}
+  #p4-browser button,#hg-browser button{margin-top:0}
+  #p4-preview-box input{min-height:36px}
+  #hg-preview-box table{margin-top:8px}
+  #hg-preview-box td,#hg-preview-box th{vertical-align:top}
+  #hg-preview-box .measured td{font-weight:600}
 </style></head><body><div id="toast-tray"></div>
 <header class="brand">
   <img src="/logo.svg" alt="LH2 AI Labs" class="brand-logo">

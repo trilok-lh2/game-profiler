@@ -111,7 +111,7 @@ python game_profiler.py --hg-repo /path/to/game     # a local Mercurial reposito
 
 ## Perforce
 
-In the UI choose **Perforce (server)**, enter the server (`P4PORT`), user and password, then **List depots and
+In the UI choose **Perforce (server)**, enter the server (`P4PORT`), user and password, then **Load depots and
 streams** to browse depots, streams and folders and **Add** the ones to measure (or type them). **Show history
 paths** shows, for each one, where its commits will be counted from; change it there if it is wrong. The run cannot
 start until the history paths of exactly these paths were shown.
@@ -187,7 +187,7 @@ Known limits:
 ## Mercurial
 
 Put each repository (a folder with `.hg`, a full clone) in `./hg-repos` (`DEFAULT_HG_REPOS_DIR`; in Docker
-`LOCAL_HG_REPOS_DIR`, mounted read-only at `/data/hg-repos`). In the UI choose **Mercurial (local)**, **List
+`LOCAL_HG_REPOS_DIR`, mounted read-only at `/data/hg-repos`). In the UI choose **Mercurial (local)**, **Load
 repositories** and **Add** the ones to measure. **Show heads** lists every open head of each repository with its
 branch, bookmarks, date (UTC) and number of files, and marks the one that will be measured; pick another head there to
 measure it instead. The run cannot start until the heads of exactly these inputs were shown, and a head chosen only
