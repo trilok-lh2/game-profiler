@@ -19,14 +19,19 @@ GRAMMARS = {
     "rs": ("rust", "array_expression"),
 }
 NUMBER = (
-    rb"(?:0[xX][0-9a-fA-F]+|0[bB][01]+|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)[fFuUlL]*"
+    rb"(?:0[xX][0-9a-fA-F]+|0[bB][01]+|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)[fFuUlL]*"
 )
 ROW = re.compile(NUMBER)
+_DENSITY_NUMBER = re.compile(rb"(?<![\w.])[+-]?" + NUMBER + rb"(?![\w.])")
 # Token order matters. Do not allow arithmetic between literals.
 VALUE = re.compile(rb"(?:[+-]\s*)?" + NUMBER + rb"(?=\s*[,}\])]|\s*$)")
 DIRECTIVE = re.compile(rb"(?m)^[ \t]*#(?:if|ifdef|ifndef|elif|else|endif)\b[^\n]*")
 MASK = rb""""(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*' """
-COMMENTS = {"py": rb"\#[^\n]*", "gd": rb"\#[^\n]*", "lua": rb"--\[\[.*?\]\]|--[^\n]*"}
+COMMENTS = {
+    "py": rb"#[^\n]*",
+    "gd": rb"#[^\n]*",
+    "lua": rb"--\[(?P<lua_comment_level>=*)\[.*?(?:\](?P=lua_comment_level)\]|\Z)|--[^\n]*",
+}
 _QUOTED_ROW = re.compile(rb"""[ \t]*(?P<quote>["'])(?P<value>.*)(?P=quote)[ \t]*,?[ \t]*\r?$""")
 _GRID_ROW = re.compile(rb"[A-Za-z0-9 #.@+_\-=~^|*/%]{8,256}")
 _GRID_CONTEXT = re.compile(
@@ -221,27 +226,42 @@ def _small_arrays(masked: bytes) -> set[int]:
     return hits
 
 
+def _numeric_density_rows(lines: list[bytes], masked: list[bytes]) -> set[int]:
+    """Count rows where numeric literals and commas occupy at least 75% of the line."""
+    rows = set()
+    for number, (line, code) in enumerate(zip(lines, masked), 1):
+        literal_chars = sum(match.end() - match.start() for match in _DENSITY_NUMBER.finditer(code))
+        if literal_chars:
+            numeric_chars = literal_chars + code.count(b",")
+            line_chars = len(line.decode("utf-8", "replace").strip())
+            if 4 * numeric_chars >= 3 * line_chars:
+                rows.add(number)
+    return rows
+
+
 def payload_rows(raw: bytes, ext: str) -> tuple[dict[str, set[int]], dict[str, set[int]]]:
     """Return disjoint data rows by rule, and executable geometry rows for review."""
     raw = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-    found = {"numeric initializer": numeric_rows(raw, ext)}
+    lines = raw.split(b"\n")
+    comments = COMMENTS.get(ext, rb"//[^\n]*|/\*.*?(?:\*/|\Z)")
+    if ext == "nut":
+        comments += rb"|#[^\n]*"
+    opaque = {
+        "py": rb'"""[\s\S]*?"""|\x27\x27\x27[\s\S]*?\x27\x27\x27',
+        "js": rb"`(?:\\.|[^`\\])*`",
+        "ts": rb"`(?:\\.|[^`\\])*`",
+        "lua": rb"\[(?P<lua_string_level>=*)\[.*?(?:\](?P=lua_string_level)\]|\Z)",
+        "gd": rb'"""[\s\S]*?"""',
+    }.get(ext, rb"R\"\([\s\S]*?\)\"")
+    masked = re.sub(
+        comments + rb"|(?:" + opaque + rb")|(?P<string>" + MASK.rstrip() + rb")",
+        lambda m: m[0] if m["string"] is not None else blank(m), raw, flags=re.S,
+    ).split(b"\n")
+    found = {"numeric density": _numeric_density_rows(lines, masked), "numeric initializer": numeric_rows(raw, ext)}
     candidates: dict[str, set[int]] = {}
     if ext in {"c", "h", "cc", "cpp", "hpp", "cxx", "inl", "cs", "js", "ts", "lua", "nut", "gd", "py"}:
-        lines = raw.split(b"\n")
         if b"/* XPM */" in raw:
             found["XPM image"] = _xpm_rows(lines)
-        comments = COMMENTS.get(ext, rb"//[^\n]*|/\*.*?(?:\*/|\Z)")
-        opaque = {
-            "py": rb'"""[\s\S]*?"""|\x27\x27\x27[\s\S]*?\x27\x27\x27',
-            "js": rb"`(?:\\.|[^`\\])*`",
-            "ts": rb"`(?:\\.|[^`\\])*`",
-            "lua": rb"(?<!-)\[\[[\s\S]*?\]\]",
-            "gd": rb'"""[\s\S]*?"""',
-        }.get(ext, rb"R\"\([\s\S]*?\)\"")
-        masked = re.sub(
-            comments + rb"|(?:" + opaque + rb")|(?P<string>" + MASK.rstrip() + rb")",
-            lambda m: m[0] if m["string"] is not None else blank(m), raw, flags=re.S,
-        ).split(b"\n")
         found["ASCII tile grid"] = _grid_rows(masked)
         found["literal game records"], placement = _record_rows(masked)
         if placement:

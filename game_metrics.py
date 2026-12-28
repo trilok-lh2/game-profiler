@@ -35,7 +35,7 @@ from typing import Any, Callable, Iterable
 import embedded_data
 import openai_loc
 
-RULES_VERSION = "game-2.4"
+RULES_VERSION = "game-2.5"
 
 THIRD_PARTY = "third_party"
 GENERATED = "generated"
@@ -1133,8 +1133,6 @@ def classify(
 
     def sources():
         for index, item in enumerate(own):
-            if not openai_key and item.loc < 5:
-                continue
             path = tree / item.path
             if path.is_symlink() or not path.resolve().is_relative_to(tree.resolve()):
                 raise RuntimeError("Source path outside checkout or symbolic link")
@@ -1142,7 +1140,7 @@ def classify(
             if not text:
                 if openai_key:
                     raise openai_loc.AnalysisError(f"Cannot read source file {index+1} or file exceeds 50 MB.")
-                out.warnings.append(f"Skipped numeric data check for {item.path} (unreadable or too large)")
+                out.warnings.append(f"Skipped embedded data check for {item.path} (unreadable or too large)")
                 continue
             yield index, path.suffix[1:].lower(), text
 

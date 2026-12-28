@@ -32,6 +32,27 @@ static const char *sprite[] = {
 
 
 class TestPayloadRules(unittest.TestCase):
+    def test_numeric_density_threshold_and_comments(self):
+        source = (
+            b"\t{12,2,3}  \r\n"  # 6 of 8 after trimming
+            b"{1,2,3}\r\n"     # 5 of 7
+            b"-1.2,0xFF,+2e-3,\r\n"
+            b"a12345,b67890\r\n"
+            b",,,,,,,,,\r\n"
+            b"/*\r\n123,456,789,\r\n*/\r\n"
+            b"// 123,456,789,\r\n"
+            b"123,456, // note\r\n"
+        )
+        self.assertEqual(embedded_data.payload_rows(source, "cpp"), ({"numeric density": {1, 3}}, {}))
+        lua_comment = b"--[=[\n123,456,789,\n]=]\n"
+        self.assertEqual(embedded_data.payload_rows(lua_comment, "lua"), ({}, {}))
+
+    def test_numeric_density_takes_precedence_and_initializer_covers_other_rows(self):
+        source = b"int points[] = {1,\n2,\n3,\n4,\n5};\n"
+        self.assertEqual(embedded_data.payload_rows(source, "c"), (
+            {"numeric density": {2, 3, 4}, "numeric initializer": {1, 5}}, {},
+        ))
+
     def test_multiple_payload_formats_share_one_source_file(self):
         source = (
             "const levelLayout = [\n" + GRID + "];\n"
@@ -89,6 +110,14 @@ class TestPayloadRules(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("scc"), "scc not installed")
 class TestDataIntegration(unittest.TestCase):
+    def test_numeric_density_counts_short_source_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "level.lua").write_text("local points = {\n  123,456,789,\n}\n", encoding="utf-8")
+            report = gm.report(gm.classify(root))
+        self.assertEqual((report["total_loc"], report["data_loc"], report["handwritten_loc"]), (3, 1, 2))
+        self.assertEqual(report["file_evidence"][0]["data_rules"], {"numeric density": 1})
+
     def test_data_format_accounting_and_reject_unrelated_extensions(self):
         files = {
             "main.tscn": '[gd_scene format=3]\n\n[node name="Main" type="Node2D"]\n',

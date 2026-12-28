@@ -98,15 +98,17 @@ class TestBuckets(TreeCase):
         for k in gm.BUCKETS:
             self.assertEqual(report[k + "_loc"], sum(r["loc"] for r in report["by_rule"][k].values()))
 
-    def test_numeric_context_and_small_state(self) -> None:
+    def test_numeric_density_without_initializer_context(self) -> None:
         self.put("mesh.h", "{1,2,3,4},\n" * 5)
         self.put("clock.js", "this.time = [\n" + "0,\n" * 7 + "];\n")
         self.put("draw.cpp", "draw(\n" + "10,\n" * 5 + "x);\n")
         self.put("computed.cpp", "int a[] = {\n" + "10,\n" * 5 + "x + 3};\n")
         self.put("comment.c", "/* int a[] = {\n" + "10,\n" * 5 + "}; */\n")
         tree, _ = self.run_it()
-        self.assertEqual(tree.loc(gm.DATA), 5)
-        self.assertEqual(tree.loc(gm.HANDWRITTEN), 23)
+        self.assertEqual(tree.loc(gm.DATA), 22)
+        self.assertEqual(tree.loc(gm.HANDWRITTEN), 6)
+        data_by_file = {item.path: item.data_loc for item in tree.files if item.data_loc}
+        self.assertEqual(data_by_file, {"mesh.h": 5, "clock.js": 7, "draw.cpp": 5, "computed.cpp": 5})
 
     def test_nested_numeric_rows_count_once(self) -> None:
         self.put("map.py", "tiles = [\n[\n" + "1,2,3,\n" * 6 + "],\n]\n")
