@@ -34,8 +34,8 @@ static const char *sprite[] = {
 class TestPayloadRules(unittest.TestCase):
     def test_numeric_density_threshold_and_comments(self):
         source = (
-            b"\t{12,2,3}  \r\n"  # 6 of 8 after trimming
-            b"{1,2,3}\r\n"     # 5 of 7
+            b"\t{ 12,      2,\t3 }  \r\n"  # 6 of 8 after excluding whitespace
+            b"{1,   2, 3}\r\n"            # 5 of 7
             b"-1.2,0xFF,+2e-3,\r\n"
             b"a12345,b67890\r\n"
             b",,,,,,,,,\r\n"
@@ -58,7 +58,7 @@ class TestPayloadRules(unittest.TestCase):
             "const levelLayout = [\n" + GRID + "];\n"
             "const objectSpawns = [\n" + RECORDS + "];\n"
             'const icon = "data:image/png;base64,iVBORw0KGgo' + "A" * 64 + '";\n'
-            "const palette = [0x000000, 0xff0000, 0x00ff00, 0xffffff, 0x101010, 0x303030];\n"
+            "const overworldPalette = [0x000000, 0xff0000, 0x00ff00, 0xffffff, 0x101010, 0x303030];\n"
             "function step() { score += 1; }\n"
         )
         rows, review = embedded_data.payload_rows(source.encode(), "js")

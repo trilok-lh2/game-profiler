@@ -172,6 +172,14 @@ class TestBuckets(TreeCase):
         self.assertEqual(self.rules_for(own), {})
         self.assertEqual({f.review for f in self.run_it()[0].files}, {"sqlite3", "sqlite", "openal", "dotween"})
 
+    def test_library_aliases_need_package_evidence(self) -> None:
+        library_paths = [f"deps/{name}/example.cpp" for name in ("absl", "boost", "bullet", "cereal", "cpprestsdk",
+                                                               "fmt", "lzma", "poco")]
+        library_paths += ["src/Boost-1.87.0/example.cpp", "src/Physics/Bullet/example.cpp"]
+        files = dict.fromkeys(library_paths + ["src/Boost/Turbo.cs", "src/AI/Bullet/Projectile.cs", "src/fmt/log.cpp"], CS)
+        files["src/Physics/Bullet/LICENSE.txt"] = "Example library licence\n"
+        self.assertEqual(self.rules_for(files), dict.fromkeys(library_paths, "general library folder"))
+
     def test_the_teams_namespace_wins_over_a_folder_name(self) -> None:
         def cs(name: str) -> str:
             return f"namespace {name} {{\n{CS}}}\n"

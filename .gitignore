@@ -5,6 +5,7 @@ __pycache__/
 .tools/
 .DS_Store
 .env
+text_svn_repos.txt
 
 # Run outputs and customer working copies (never publish customer data)
 outputs/raw-extracts/*

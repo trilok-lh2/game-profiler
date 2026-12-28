@@ -35,7 +35,7 @@ from typing import Any, Callable, Iterable
 import embedded_data
 import openai_loc
 
-RULES_VERSION = "game-2.5"
+RULES_VERSION = "game-2.6"
 
 THIRD_PARTY = "third_party"
 GENERATED = "generated"
@@ -80,11 +80,12 @@ THIRD_PARTY_DIRS = {
 }
 # Where teams keep what they bought in the Unity Asset Store; the whole folder name, any capitals.
 ASSET_STORE_DIRS = {"asset_store", "assetstore", "asset store", "asset-store"}
-# General libraries any project can contain. Left out because games use the words themselves: boost, bootstrap, harmony.
+# General libraries any project can contain. Folder names require supporting package evidence.
 GENERAL_LIBRARY_DIRS = {
     # C and C++
-    "abseil", "abseil-cpp", "googletest", "gtest", "gmock", "googlemock", "catch2", "doctest", "sqlite", "sqlite3",
-    "eigen", "eigen3", "glm", "fmtlib", "libevent", "libuv", "libzmq", "zeromq", "grpc", "curl", "expat", "libexpat",
+    "abseil", "abseil-cpp", "absl", "googletest", "gtest", "gmock", "googlemock", "catch2", "doctest", "sqlite", "sqlite3",
+    "eigen", "eigen3", "glm", "fmt", "fmtlib", "boost", "bullet", "libevent", "libuv", "libzmq", "zeromq", "grpc",
+    "curl", "expat", "libexpat",
     "libxml2", "pcre", "pcre2", "icu", "libiconv", "bzip2", "liblzma", "minizip", "miniz", "brotli", "libsodium",
     "cryptopp", "libtomcrypt", "jsoncpp", "yaml-cpp", "rapidxml", "cjson", "lodepng", "libwebp", "libtiff", "giflib",
     "opencv", "opencv2", "harfbuzz", "wxwidgets", "pybind11", "xxhash", "mimalloc", "jemalloc", "tbb", "nanosvg", "stb",
@@ -96,12 +97,12 @@ GENERAL_LIBRARY_DIRS = {
     "bower_components",
     # C and C++: scripting and data
     "duktape", "quickjs", "mujs", "jerryscript", "chaiscript", "sol2", "luabind", "luabridge", "lua-cjson",
-    "luasocket", "luafilesystem", "mruby", "msgpack", "msgpack-c", "capnproto", "libconfig", "inih", "simpleini",
+    "luasocket", "luafilesystem", "mruby", "msgpack", "msgpack-c", "capnproto", "cereal", "libconfig", "inih", "simpleini",
     "toml11", "tomlplusplus", "leveldb", "rocksdb", "lmdb", "hiredis",
     # C and C++: compression, security and network
-    "libzip", "zziplib", "lzma-sdk", "lzmasdk", "lzo", "minilzo", "zlib-ng", "libdeflate", "wolfssl", "boringssl",
+    "libzip", "zziplib", "lzma", "lzma-sdk", "lzmasdk", "lzo", "minilzo", "zlib-ng", "libdeflate", "wolfssl", "boringssl",
     "libressl", "gnutls", "asio", "websocketpp", "uwebsockets", "cpp-httplib", "miniupnpc", "libnatpmp",
-    "libircclient", "webrtc", "libcef",
+    "libircclient", "webrtc", "libcef", "poco", "cpprestsdk",
     # C and C++: text, geometry and helpers
     "utf8cpp", "utfcpp", "fribidi", "sheenbidi", "msdfgen", "msdf-atlas-gen", "freetype2", "freetype-gl", "libusb",
     "hidapi", "unittest++", "unittestpp", "cppunit", "gflags", "glog", "tclap", "cxxopts", "cli11", "fast_float",

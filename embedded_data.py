@@ -227,13 +227,13 @@ def _small_arrays(masked: bytes) -> set[int]:
 
 
 def _numeric_density_rows(lines: list[bytes], masked: list[bytes]) -> set[int]:
-    """Count rows where numeric literals and commas occupy at least 75% of the line."""
+    """Count rows where numeric literals and commas make up at least 75% of non-whitespace characters."""
     rows = set()
     for number, (line, code) in enumerate(zip(lines, masked), 1):
         literal_chars = sum(match.end() - match.start() for match in _DENSITY_NUMBER.finditer(code))
         if literal_chars:
             numeric_chars = literal_chars + code.count(b",")
-            line_chars = len(line.decode("utf-8", "replace").strip())
+            line_chars = sum(len(part) for part in line.decode("utf-8", "replace").split())
             if 4 * numeric_chars >= 3 * line_chars:
                 rows.add(number)
     return rows
