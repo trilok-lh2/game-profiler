@@ -180,6 +180,149 @@ _IMAGE_URI = re.compile(
     rb"""(?P<quote>["'])data:image/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/]{48,}={0,2}(?P=quote)\s*[,;]?\s*"""
 )
 
+# These explanations describe the detection rules, including the generic rules
+# that establish little about how the payload was produced.
+DATA_REASONS = {
+    "numeric density": "Numeric literals and commas account for at least 75% of the line's non-whitespace characters.",
+    "numeric initializer": "The line belongs to an initializer made up of numeric literals.",
+    "XPM image": "The XPM header, dimensions, palette and pixel rows agree.",
+    "ASCII tile grid": "Equal-width text rows use a small set of repeated symbols in a map or grid declaration.",
+    "literal game records": "Repeated records in a game-data declaration share the same shape and contain literal values.",
+    "named numeric table": "A game-data declaration such as a palette, vertex list or tile map contains numeric values.",
+    "inline image data URI": "The line embeds a base64 image data URI.",
+    "packed tile bytes": "The line supplies a hexdata call with a contiguous sequence of hexadecimal byte pairs.",
+    "TIC-80 visual data": "The line is a hexadecimal row inside a closed TIC-80 visual asset section.",
+    "OpenAI classification": "The selected OpenAI model classified the source line as embedded data.",
+    "computed placement records": "Repeated placement records contain computed coordinates.",
+    "repeated draw calls": "A sequence of literal draw calls may contain placement data.",
+}
+
+_ASSET_RULES = {
+    "XPM image": ("raster_image", "XPM", None),
+    "ASCII tile grid": ("tile_map", "ASCII grid", None),
+    "literal game records": ("game_records", "literal records", None),
+    "inline image data URI": ("raster_image", "base64 image data URI", None),
+    "packed tile bytes": ("packed_bytes", "hexadecimal byte string", None),
+    "TIC-80 visual data": ("cartridge_visual_data", "TIC-80 text project", "TIC-80 project serializer"),
+}
+
+_C_ARRAY = re.compile(
+    rb"\b(?P<type>GLfloat|GLint|GLuint|GLushort|GLubyte|Palette|RoadDriveEntry|"
+    rb"fixed_t|angle_t|vec2|int|float|unsigned[ \t]+char)[ \t]+"
+    rb"(?P<name>[A-Za-z_]\w*)\s*(?:\[[ \t]*\d*[ \t]*\])?\s*=\s*(?:\{|vec2\[\d+\]\()"
+)
+_ARRAY_END = re.compile(rb"(?m)^[ \t]*(?:\}|\))[ \t]*;|\}[ \t]*;")
+_GL_STREAM = {
+    "positions": re.compile(rb"\bglVertexPointer\(\s*3\s*,\s*GL_FLOAT\s*,\s*0\s*,\s*(\w+)\s*\)"),
+    "normals": re.compile(rb"\bglNormalPointer\(\s*GL_FLOAT\s*,\s*0\s*,\s*(\w+)\s*\)"),
+    "texture_coordinates": re.compile(rb"\bglTexCoordPointer\(\s*2\s*,\s*GL_FLOAT\s*,\s*0\s*,\s*(\w+)\s*\)"),
+    "indices": re.compile(
+        rb"\bglDrawElements\(\s*GL_TRIANGLES\s*,\s*\d+\s*,\s*GL_UNSIGNED_(?:INT|SHORT|BYTE)"
+        rb"\s*,\s*&?\s*(\w+)(?:\[0\])?\s*\)"
+    ),
+}
+_STRUCTURED_ARRAYS = {
+    b"Palette": ("color_palette", "palette initializer", "The array initializer is declared with the Palette type."),
+    b"RoadDriveEntry": ("movement_path", "road movement records",
+                        "The initializer contains RoadDriveEntry records."),
+}
+_TRIG_TABLES = {
+    b"finesine": "fixed-point sine lookup",
+    b"finetangent": "fixed-point tangent lookup",
+    b"tantoangle": "slope-to-angle lookup",
+}
+_BYTE_LITERAL = re.compile(rb"\s*0[xX]([0-9a-fA-F]{2})\s*(?:,|$)")
+
+
+def line_ranges(rows: set[int]) -> list[list[int]]:
+    """Inclusive one-based intervals, retaining gaps between matched rows."""
+    ranges: list[list[int]] = []
+    for row in sorted(rows):
+        if ranges and ranges[-1][1] + 1 == row:
+            ranges[-1][1] = row
+        else:
+            ranges.append([row, row])
+    return ranges
+
+
+def row_evidence(rules: dict[str, set[int]]) -> list[dict]:
+    return [{"rule": rule, "reason": DATA_REASONS[rule], "loc": len(rows), "line_ranges": line_ranges(rows)}
+            for rule, rows in rules.items() if rows]
+
+
+def _embedded_byte_format(code: bytes) -> tuple[str, str, str] | None:
+    """Identify known headers in the first bytes of a C resource initializer."""
+    prefix = bytearray()
+    cursor = 0
+    while len(prefix) < 512 and (literal := _BYTE_LITERAL.match(code, cursor)):
+        prefix.append(int(literal[1], 16))
+        cursor = literal.end()
+    for signature, name in ((b"\x89PNG\r\n\x1a\n", "PNG"), (b"GIF87a", "GIF"), (b"GIF89a", "GIF"),
+                            (b"\xff\xd8\xff", "JPEG")):
+        if prefix.startswith(signature):
+            return "raster_image", f"embedded {name} bytes", f"The byte array begins with the {name} signature."
+    if re.match(rb"\s*(?:<\?xml[^>]*\?>\s*)?<svg(?:\s|>)", prefix):
+        return "vector_image", "embedded SVG bytes", "The byte array begins with an SVG document."
+    return None
+
+
+def provenance(raw: bytes, ext: str, rules: dict[str, set[int]]) -> list[dict]:
+    """Evidence about the contents of already-counted rows."""
+    spans = [{
+        "kind": kind, "representation": representation, "producer": producer,
+        "producer_confidence": "likely" if producer else "unknown",
+        "reason": DATA_REASONS[rule], "line_ranges": line_ranges(rules[rule]),
+    } for rule, (kind, representation, producer) in _ASSET_RULES.items() if rules.get(rule)]
+
+    if ext not in {"c", "h", "cc", "cpp", "cxx", "hpp", "inl", "glsl", "vert", "frag"}:
+        return spans
+    raw = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    if not any(marker in raw for marker in (
+        b"glDrawElements", b"Palette", b"RoadDriveEntry", b"finesine", b"finetangent", b"tantoangle",
+        b"poissonDisc", b"stepsizeTable", b"unsigned char",
+    )):
+        return spans
+    code = mask_source(raw, ext, keep_strings=False)
+    bindings = {role: set(pattern.findall(code)) for role, pattern in _GL_STREAM.items()}
+    mesh = bool(bindings["positions"] and bindings["indices"])
+    counted = set().union(*rules.values())
+    for match in _C_ARRAY.finditer(code):
+        name, kind = match["name"], match["type"]
+        end = _ARRAY_END.search(code, match.end())
+        if not end:
+            continue
+        role = next((role for role, names in bindings.items() if name in names), "")
+        if mesh and role:
+            description = ("indexed_mesh", "OpenGL indexed triangles",
+                           f"The OpenGL draw pipeline binds {name.decode()} as {role.replace('_', ' ')}.")
+        elif kind in _STRUCTURED_ARRAYS:
+            description = _STRUCTURED_ARRAYS[kind]
+        elif name in _TRIG_TABLES and kind in {b"int", b"fixed_t", b"angle_t"}:
+            description = ("math_lookup_table", _TRIG_TABLES[name],
+                           f"The numeric initializer declares the conventional {name.decode()} lookup table.")
+        elif (kind == b"int" and name in {b"indexTable", b"stepsizeTable"}
+              and re.search(rb"(?i)\b\w*adpcm(?:encode|decode)\w*\s*\(", code)):
+            description = ("codec_lookup_table", "ADPCM lookup table",
+                           f"The file implements ADPCM functions and declares {name.decode()}.")
+        elif kind == b"vec2" and name == b"poissonDisc" and re.search(rb"\bpoissonDisc\[\s*[A-Za-z_]\w*\s*\]", code):
+            description = ("shader_sample_kernel", "Poisson-disc offsets",
+                           "The shader declares and indexes a Poisson-disc sample array.")
+        elif kind.startswith(b"unsigned") and (byte_format := _embedded_byte_format(
+            code[match.end():min(end.start(), match.end() + 4096)]
+        )):
+            description = byte_format
+        else:
+            continue
+        first = code.count(b"\n", 0, match.start()) + 1
+        last = first + code.count(b"\n", match.start(), end.start())
+        rows = counted.intersection(range(first, last + 1))
+        if rows:
+            asset_kind, representation, reason = description
+            spans.append({"kind": asset_kind, "representation": representation, "symbol": name.decode(),
+                          "producer": None, "producer_confidence": "unknown", "reason": reason,
+                          "line_ranges": line_ranges(rows)})
+    return spans
+
 
 def cartridge_visual_rows(raw: bytes) -> set[int]:
     """TIC-80 text projects serialize visual assets in Lua comment lines SCC omits."""
@@ -239,10 +382,7 @@ def _numeric_density_rows(lines: list[bytes], masked: list[bytes]) -> set[int]:
     return rows
 
 
-def payload_rows(raw: bytes, ext: str) -> tuple[dict[str, set[int]], dict[str, set[int]]]:
-    """Return disjoint data rows by rule, and executable geometry rows for review."""
-    raw = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-    lines = raw.split(b"\n")
+def mask_source(raw: bytes, ext: str, *, keep_strings: bool) -> bytes:
     comments = COMMENTS.get(ext, rb"//[^\n]*|/\*.*?(?:\*/|\Z)")
     if ext == "nut":
         comments += rb"|#[^\n]*"
@@ -253,10 +393,17 @@ def payload_rows(raw: bytes, ext: str) -> tuple[dict[str, set[int]], dict[str, s
         "lua": rb"\[(?P<lua_string_level>=*)\[.*?(?:\](?P=lua_string_level)\]|\Z)",
         "gd": rb'"""[\s\S]*?"""',
     }.get(ext, rb"R\"\([\s\S]*?\)\"")
-    masked = re.sub(
+    return re.sub(
         comments + rb"|(?:" + opaque + rb")|(?P<string>" + MASK.rstrip() + rb")",
-        lambda m: m[0] if m["string"] is not None else blank(m), raw, flags=re.S,
-    ).split(b"\n")
+        lambda m: m[0] if keep_strings and m["string"] is not None else blank(m), raw, flags=re.S,
+    )
+
+
+def payload_rows(raw: bytes, ext: str) -> tuple[dict[str, set[int]], dict[str, set[int]]]:
+    """Return disjoint data rows by rule, and executable geometry rows for review."""
+    raw = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    lines = raw.split(b"\n")
+    masked = mask_source(raw, ext, keep_strings=True).split(b"\n")
     found = {"numeric density": _numeric_density_rows(lines, masked), "numeric initializer": numeric_rows(raw, ext)}
     candidates: dict[str, set[int]] = {}
     if ext in {"c", "h", "cc", "cpp", "hpp", "cxx", "inl", "cs", "js", "ts", "lua", "nut", "gd", "py"}:

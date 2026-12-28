@@ -35,7 +35,7 @@ from typing import Any, Callable, Iterable
 import embedded_data
 import openai_loc
 
-RULES_VERSION = "game-2.6"
+RULES_VERSION = "game-2.7"
 
 THIRD_PARTY = "third_party"
 GENERATED = "generated"
@@ -413,6 +413,10 @@ class CodeFile:
     data_rules: dict[str, int] = field(default_factory=dict)
     data_review_loc: int = 0
     data_review_rules: dict[str, int] = field(default_factory=dict)
+    data_evidence: list[dict] = field(default_factory=list, repr=False)
+    data_provenance: list[dict] = field(default_factory=list, repr=False)
+    data_review_evidence: list[dict] = field(default_factory=list, repr=False)
+    data_source_candidates: list[dict] = field(default_factory=list, repr=False)
 
 
 @dataclass
@@ -434,6 +438,7 @@ class Tree:
     analysis: str = "local"
     skipped_text: dict[str, dict[str, Any]] = field(default_factory=dict)
     standalone_game_data: dict[str, dict[str, int]] = field(default_factory=dict)
+    standalone_data_evidence: list[dict] = field(default_factory=list, repr=False)
 
     def loc(self, bucket: str | None = None) -> int:
         if bucket == DATA:
@@ -1061,6 +1066,50 @@ class Rules:
         return next((d for d in low.split("/")[:-1] if d in names), "")
 
 
+_STANDALONE_DATA_REASONS = {
+    "SVG": "The file was counted as SVG vector artwork.",
+    "Tiled map": "The .tmx file has the expected map element.",
+    "Tiled tileset": "The .tsx file has the expected tileset element and tile width.",
+    "Godot scene": "The file has a Godot scene header and no recognized inline script source field.",
+    "Godot resource": "The file has a Godot resource header and no recognized inline script source field.",
+    "Simutrans object definitions": "The file declares an object in a recognized Simutrans directory.",
+    "Simutrans configuration": "The file is in a recognized Simutrans configuration location.",
+    "Simutrans translation": "The file is in a recognized Simutrans translation location.",
+}
+
+
+def _standalone_data_entry(root: Path, path: str, language: str, loc: int) -> dict:
+    entry = {"path": path, "data_loc": loc, "scope": "file", "format": language,
+             "reason": _STANDALONE_DATA_REASONS.get(
+                 language, f"The counter identified {language} as a standalone data format."
+             )}
+    if language == "SVG":
+        head = _head(root / path, 8192)
+        svg = re.search(rb"<svg\b[^>]*>", head, re.S)
+        if svg and re.search(rb"""\binkscape:version\s*=\s*["'][^"']+["']""", svg[0]) and (
+            b"http://www.inkscape.org/namespaces/inkscape" in svg[0]
+        ):
+            entry["provenance"] = {"kind": "vector_image", "producer": "Inkscape",
+                                   "producer_confidence": "declared",
+                                   "reason": "The SVG root declares the Inkscape namespace and an Inkscape version."}
+    return entry
+
+
+def _mesh_source_candidates(root: Path, rel: str, in_scope: Callable[[str], bool]) -> list[dict]:
+    source = Path(rel)
+    candidates = []
+    for folder in dict.fromkeys((source.parent, Path("src-graphics"), Path("art"), Path("models"), Path("assets"))):
+        candidate = folder / source.with_suffix(".blend").name
+        path = root / candidate
+        if (not in_scope(candidate.as_posix()) or path.is_symlink()
+                or not path.resolve().is_relative_to(root.resolve()) or not path.is_file()):
+            continue
+        if _head(path, 12).startswith(b"BLENDER"):
+            candidates.append({"path": candidate.as_posix(), "format": "Blender scene", "confidence": "possible",
+                               "reason": "An in-scope Blender scene shares the mesh source file's stem."})
+    return candidates
+
+
 def classify(
     tree: Path,
     *,
@@ -1106,10 +1155,15 @@ def classify(
         if not in_scope(rel):
             out.unversioned_skipped += 1
             continue
-        if language.lower() in DATA_LANGUAGES or (rel.lower().endswith(".ts") and _head(tree / rel, 200).lstrip().startswith(b"<")):
+        qt_translation = rel.lower().endswith(".ts") and _head(tree / rel, 200).lstrip().startswith(b"<")
+        if language.lower() in DATA_LANGUAGES or qt_translation:
             # Qt keeps translations in XML files that are also called .ts
             out.data_loc += loc
             out.data_files += 1
+            if loc:
+                out.standalone_data_evidence.append(
+                    _standalone_data_entry(tree, rel, "Qt translation XML" if qt_translation else language, loc)
+                )
             if Path(rel).suffix.lower() in GAME_DATA_EXTS:
                 entry = out.standalone_game_data.setdefault(language, {"files": 0, "loc": 0})
                 entry["files"] += 1
@@ -1132,8 +1186,10 @@ def classify(
     # Finish all provenance corrections before splitting mixed source files.
     own = [item for item in out.handwritten() if item.loc > 0]
 
-    def sources():
+    def sources(selected=None):
         for index, item in enumerate(own):
+            if selected is not None and index not in selected:
+                continue
             path = tree / item.path
             if path.is_symlink() or not path.resolve().is_relative_to(tree.resolve()):
                 raise RuntimeError("Source path outside checkout or symbolic link")
@@ -1145,21 +1201,36 @@ def classify(
                 continue
             yield index, path.suffix[1:].lower(), text
 
+    def record_data_evidence(item: CodeFile, raw: bytes, ext: str, evidence: dict[str, set[int]]) -> None:
+        item.data_evidence.extend(embedded_data.row_evidence(evidence))
+        provenance = embedded_data.provenance(raw, ext, evidence)
+        item.data_provenance.extend(provenance)
+        if any(entry["kind"] == "indexed_mesh" for entry in provenance):
+            item.data_source_candidates = _mesh_source_candidates(tree, item.path, in_scope)
+
     data_rows: dict[int, set[int]] = {}
     if openai_key:
         out.analysis = openai_model
         if log:
             log.info("OpenAI %s: %d source files, %d code lines", out.analysis, len(own), out.loc(HANDWRITTEN))
         counts = openai_loc.classify(sources(), openai_key, tick, len(own), openai_model, data_rows=data_rows)
+        # The model supplies the counted rows. Local signatures explain any payloads they intersect.
+        for index, ext, text in sources(data_rows):
+            if counts[index] <= own[index].loc:
+                record_data_evidence(own[index], text.encode(), ext, {"OpenAI classification": data_rows[index]})
     else:
         for index, ext, text in sources():
-            evidence, candidates = embedded_data.payload_rows(text.encode(), ext)
+            raw = text.encode()
+            evidence, candidates = embedded_data.payload_rows(raw, ext)
             if evidence:
                 data_rows[index] = set().union(*evidence.values())
                 own[index].data_rules = {rule: len(rows) for rule, rows in evidence.items()}
+                if len(data_rows[index]) <= own[index].loc:
+                    record_data_evidence(own[index], raw, ext, evidence)
             if candidates:
                 own[index].data_review_loc = len(set().union(*candidates.values()))
                 own[index].data_review_rules = {rule: len(rows) for rule, rows in candidates.items()}
+                own[index].data_review_evidence = embedded_data.row_evidence(candidates)
         counts = {index: len(rows) for index, rows in data_rows.items()}
     for index, count in counts.items():
         item = own[index]
@@ -1192,6 +1263,7 @@ def classify(
             item.data_loc += extra
             item.data_rows.update(extra_rows)
             item.data_rules["TIC-80 visual data"] = extra
+            record_data_evidence(item, b"", "lua", {"TIC-80 visual data": extra_rows})
     if log is not None:
         log.info(
             "loc: engine=%s total=%s handwritten=%s generated=%s third_party=%s data=%s (utf16 converted=%s)",
@@ -1321,10 +1393,15 @@ def report(tree: Tree) -> dict[str, Any]:
             {"path": f.path, "bucket": f.bucket, "loc": f.loc, "data_loc": f.data_loc,
              "rule": f.rule, "review": f.review,
              **({"data_rules": f.data_rules} if f.data_rules else {}),
+             **({"data_evidence": f.data_evidence} if f.data_evidence else {}),
+             **({"data_provenance": f.data_provenance} if f.data_provenance else {}),
+             **({"data_source_candidates": f.data_source_candidates} if f.data_source_candidates else {}),
+             **({"data_review_evidence": f.data_review_evidence} if f.data_review_evidence else {}),
              **({"data_review_loc": f.data_review_loc, "data_review_rules": f.data_review_rules} if f.data_review_loc else {})}
             for f in tree.files if f.bucket != HANDWRITTEN or f.review or f.data_loc or f.data_review_loc
         ],
         "standalone_game_data": tree.standalone_game_data,
+        "standalone_data_evidence": tree.standalone_data_evidence,
         "data_review_loc": sum(f.data_review_loc for f in tree.files),
         "review_folders": dict(sorted(review.items(), key=lambda kv: (-kv[1], kv[0]))),
         "by_rule": {b: dict(sorted(r.items(), key=lambda kv: (-kv[1]["loc"], kv[0]))) for b, r in rules.items()},

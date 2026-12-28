@@ -1,0 +1,656 @@
+{
+  "rules_version": "game-2.7",
+  "projects": [
+    {
+      "project": "foobillard",
+      "repository": "https://github.com/alrusdi/foobillardplus",
+      "revision": "56015e3ed8d995fc8cb5ede0cbc4241b6bcec690",
+      "file_evidence": [
+        {
+          "path": "src/chess.c",
+          "bucket": "handwritten",
+          "loc": 50,
+          "data_loc": 12091,
+          "rule": "own source",
+          "review": "",
+          "data_rules": {
+            "numeric density": 12091
+          },
+          "data_evidence": [
+            {
+              "rule": "numeric density",
+              "reason": "Numeric literals and commas account for at least 75% of the line's non-whitespace characters.",
+              "loc": 12091,
+              "line_ranges": [
+                [
+                  82,
+                  1595
+                ],
+                [
+                  1598,
+                  6386
+                ],
+                [
+                  6389,
+                  11075
+                ],
+                [
+                  11078,
+                  12178
+                ]
+              ]
+            }
+          ],
+          "data_provenance": [
+            {
+              "kind": "indexed_mesh",
+              "representation": "OpenGL indexed triangles",
+              "symbol": "VertexData",
+              "producer": null,
+              "producer_confidence": "unknown",
+              "reason": "The OpenGL draw pipeline binds VertexData as positions.",
+              "line_ranges": [
+                [
+                  82,
+                  1595
+                ]
+              ]
+            },
+            {
+              "kind": "indexed_mesh",
+              "representation": "OpenGL indexed triangles",
+              "symbol": "NormalData",
+              "producer": null,
+              "producer_confidence": "unknown",
+              "reason": "The OpenGL draw pipeline binds NormalData as normals.",
+              "line_ranges": [
+                [
+                  1598,
+                  6386
+                ]
+              ]
+            },
+            {
+              "kind": "indexed_mesh",
+              "representation": "OpenGL indexed triangles",
+              "symbol": "TexCoordData",
+              "producer": null,
+              "producer_confidence": "unknown",
+              "reason": "The OpenGL draw pipeline binds TexCoordData as texture coordinates.",
+              "line_ranges": [
+                [
+                  6389,
+                  11075
+                ]
+              ]
+            },
+            {
+              "kind": "indexed_mesh",
+              "representation": "OpenGL indexed triangles",
+              "symbol": "Indices",
+              "producer": null,
+              "producer_confidence": "unknown",
+              "reason": "The OpenGL draw pipeline binds Indices as indices.",
+              "line_ranges": [
+                [
+                  11078,
+                  12178
+                ]
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "project": "doom",
+      "repository": "https://github.com/id-Software/DOOM",
+      "revision": "a77dfb96cb91780ca334d0d4cfd86957558007e0",
+      "file_evidence": [
+        {
+          "path": "linuxdoom-1.10/tables.c",
+          "bucket": "handwritten",
+          "loc": 23,
+          "data_loc": 2049,
+          "rule": "own source",
+          "review": "",
+          "data_rules": {
+            "numeric density": 2049
+          },
+          "data_evidence": [
+            {
+              "rule": "numeric density",
+              "reason": "Numeric literals and commas account for at least 75% of the line's non-whitespace characters.",
+              "loc": 2049,
+              "line_ranges": [
+                [
+                  69,
+                  580
+                ],
+                [
+                  586,
+                  1865
+                ],
+                [
+                  1872,
+                  2128
+                ]
+              ]
+            }
+          ],
+          "data_provenance": [
+            {
+              "kind": "math_lookup_table",
+              "representation": "fixed-point tangent lookup",
+              "symbol": "finetangent",
+              "producer": null,
+              "producer_confidence": "unknown",
+              "reason": "The numeric initializer declares the conventional finetangent lookup table.",
+              "line_ranges": [
+                [
+                  69,
+                  580
+                ]
+              ]
+            },
+            {
+              "kind": "math_lookup_table",
+              "representation": "fixed-point sine lookup",
+              "symbol": "finesine",
+              "producer": null,
+              "producer_confidence": "unknown",
+              "reason": "The numeric initializer declares the conventional finesine lookup table.",
+              "line_ranges": [
+                [
+                  586,
+                  1865
+                ]
+              ]
+            },
+            {
+              "kind": "math_lookup_table",
+              "representation": "slope-to-angle lookup",
+              "symbol": "tantoangle",
+              "producer": null,
+              "producer_confidence": "unknown",
+              "reason": "The numeric initializer declares the conventional tantoangle lookup table.",
+              "line_ranges": [
+                [
+                  1872,
+                  2128
+                ]
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "project": "openttd",
+      "repository": "https://github.com/OpenTTD/OpenTTD",
+      "revision": "37bd2743beee259eee9b4f74b8a2f9c44cef1c2f",
+      "file_evidence": [
+        {
+          "path": "src/table/palettes.h",
+          "bucket": "handwritten",
+          "loc": 43,
+          "data_loc": 66,
+          "rule": "own source",
+          "review": "",
+          "data_rules": {
+            "numeric density": 66
+          },
+          "data_evidence": [
+            {
+              "rule": "numeric density",
+              "reason": "Numeric literals and commas account for at least 75% of the line's non-whitespace characters.",
+              "loc": 66,
+              "line_ranges": [
+                [
+                  18,
+                  19
+                ],
+                [
+                  21,
+                  24
+                ],
+                [
+                  26,
+                  28
+                ],
+                [
+                  30,
+                  33
+                ],
+                [
+                  35,
+                  38
+                ],
+                [
+                  40,
+                  44
+                ],
+                [
+                  46,
+                  63
+                ],
+                [
+                  65,
+                  72
+                ],
+                [
+                  74,
+                  77
+                ],
+                [
+                  88,
+                  88
+                ],
+                [
+                  115,
+                  115
+                ],
+                [
+                  119,
+                  119
+                ],
+                [
+                  127,
+                  127
+                ],
+                [
+                  130,
+                  131
+                ],
+                [
+                  134,
+                  137
+                ],
+                [
+                  140,
+                  143
+                ]
+              ]
+            }
+          ],
+          "data_provenance": [
+            {
+              "kind": "color_palette",
+              "representation": "palette initializer",
+              "symbol": "_palette",
+              "producer": null,
+              "producer_confidence": "unknown",
+              "reason": "The array initializer is declared with the Palette type.",
+              "line_ranges": [
+                [
+                  18,
+                  19
+                ],
+                [
+                  21,
+                  24
+                ],
+                [
+                  26,
+                  28
+                ],
+                [
+                  30,
+                  33
+                ],
+                [
+                  35,
+                  38
+                ],
+                [
+                  40,
+                  44
+                ],
+                [
+                  46,
+                  63
+                ],
+                [
+                  65,
+                  72
+                ],
+                [
+                  74,
+                  77
+                ],
+                [
+                  88,
+                  88
+                ]
+              ]
+            }
+          ]
+        },
+        {
+          "path": "src/table/roadveh_movement.h",
+          "bucket": "handwritten",
+          "loc": 1405,
+          "data_loc": 58,
+          "rule": "own source",
+          "review": "",
+          "data_rules": {
+            "numeric density": 58
+          },
+          "data_evidence": [
+            {
+              "rule": "numeric density",
+              "reason": "Numeric literals and commas account for at least 75% of the line's non-whitespace characters.",
+              "loc": 58,
+              "line_ranges": [
+                [
+                  183,
+                  185
+                ],
+                [
+                  294,
+                  296
+                ],
+                [
+                  465,
+                  469
+                ],
+                [
+                  489,
+                  493
+                ],
+                [
+                  514,
+                  515
+                ],
+                [
+                  523,
+                  524
+                ],
+                [
+                  545,
+                  549
+                ],
+                [
+                  561,
+                  565
+                ],
+                [
+                  741,
+                  745
+                ],
+                [
+                  765,
+                  769
+                ],
+                [
+                  790,
+                  791
+                ],
+                [
+                  799,
+                  800
+                ],
+                [
+                  821,
+                  825
+                ],
+                [
+                  837,
+                  841
+                ],
+                [
+                  1089,
+                  1092
+                ]
+              ]
+            }
+          ],
+          "data_provenance": [
+            {
+              "kind": "movement_path",
+              "representation": "road movement records",
+              "symbol": "_roadveh_drive_data_11",
+              "producer": null,
+              "producer_confidence": "unknown",
+              "reason": "The initializer contains RoadDriveEntry records.",
+              "line_ranges": [
+                [
+                  183,
+                  185
+                ]
+              ]
+            },
+            {
+              "kind": "movement_path",
+              "representation": "road movement records",
+              "symbol": "_roadveh_drive_data_19",
+              "producer": null,
+              "producer_confidence": "unknown",
+              "reason": "The initializer contains RoadDriveEntry records.",
+              "line_ranges": [
+                [
+                  294,
+                  296
+                ]
+              ]
+            },
+            {
+              "kind": "movement_path",
+              "representation": "road movement records",
+              "symbol": "_rv_station_left_sw_far",
+              "producer": null,
+              "producer_confidence": "unknown",
+              "reason": "The initializer contains RoadDriveEntry records.",
+              "line_ranges": [
+                [
+                  465,
+                  469
+                ],
+                [
+                  489,
+                  493
+                ]
+              ]
+            },
+            {
+              "kind": "movement_path",
+              "representation": "road movement records",
+              "symbol": "_rv_station_left_nw_far",
+              "producer": null,
+              "producer_confidence": "unknown",
+              "reason": "The initializer contains RoadDriveEntry records.",
+              "line_ranges": [
+                [
+                  514,
+                  515
+                ],
+                [
+                  523,
+                  524
+                ]
+              ]
+            },
+            {
+              "kind": "movement_path",
+              "representation": "road movement records",
+              "symbol": "_rv_station_left_sw_near",
+              "producer": null,
+              "producer_confidence": "unknown",
+              "reason": "The initializer contains RoadDriveEntry records.",
+              "line_ranges": [
+                [
+                  545,
+                  549
+                ],
+                [
+                  561,
+                  565
+                ]
+              ]
+            },
+            {
+              "kind": "movement_path",
+              "representation": "road movement records",
+              "symbol": "_rv_station_right_sw_far",
+              "producer": null,
+              "producer_confidence": "unknown",
+              "reason": "The initializer contains RoadDriveEntry records.",
+              "line_ranges": [
+                [
+                  741,
+                  745
+                ],
+                [
+                  765,
+                  769
+                ]
+              ]
+            },
+            {
+              "kind": "movement_path",
+              "representation": "road movement records",
+              "symbol": "_rv_station_right_nw_far",
+              "producer": null,
+              "producer_confidence": "unknown",
+              "reason": "The initializer contains RoadDriveEntry records.",
+              "line_ranges": [
+                [
+                  790,
+                  791
+                ],
+                [
+                  799,
+                  800
+                ]
+              ]
+            },
+            {
+              "kind": "movement_path",
+              "representation": "road movement records",
+              "symbol": "_rv_station_right_sw_near",
+              "producer": null,
+              "producer_confidence": "unknown",
+              "reason": "The initializer contains RoadDriveEntry records.",
+              "line_ranges": [
+                [
+                  821,
+                  825
+                ],
+                [
+                  837,
+                  841
+                ]
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "project": "ioq3",
+      "repository": "https://github.com/ioquake/ioq3",
+      "revision": "d145e39361b1463814d27476c319438b9e65877e",
+      "file_evidence": [
+        {
+          "path": "code/client/snd_adpcm.c",
+          "bucket": "handwritten",
+          "loc": 179,
+          "data_loc": 11,
+          "rule": "own source",
+          "review": "",
+          "data_rules": {
+            "numeric density": 11
+          },
+          "data_evidence": [
+            {
+              "rule": "numeric density",
+              "reason": "Numeric literals and commas account for at least 75% of the line's non-whitespace characters.",
+              "loc": 11,
+              "line_ranges": [
+                [
+                  39,
+                  40
+                ],
+                [
+                  44,
+                  52
+                ]
+              ]
+            }
+          ],
+          "data_provenance": [
+            {
+              "kind": "codec_lookup_table",
+              "representation": "ADPCM lookup table",
+              "symbol": "indexTable",
+              "producer": null,
+              "producer_confidence": "unknown",
+              "reason": "The file implements ADPCM functions and declares indexTable.",
+              "line_ranges": [
+                [
+                  39,
+                  40
+                ]
+              ]
+            },
+            {
+              "kind": "codec_lookup_table",
+              "representation": "ADPCM lookup table",
+              "symbol": "stepsizeTable",
+              "producer": null,
+              "producer_confidence": "unknown",
+              "reason": "The file implements ADPCM functions and declares stepsizeTable.",
+              "line_ranges": [
+                [
+                  44,
+                  52
+                ]
+              ]
+            }
+          ]
+        },
+        {
+          "path": "code/renderergl2/glsl/ssao_fp.glsl",
+          "bucket": "handwritten",
+          "loc": 65,
+          "data_loc": 5,
+          "rule": "own source",
+          "review": "",
+          "data_rules": {
+            "numeric density": 5
+          },
+          "data_evidence": [
+            {
+              "rule": "numeric density",
+              "reason": "Numeric literals and commas account for at least 75% of the line's non-whitespace characters.",
+              "loc": 5,
+              "line_ranges": [
+                [
+                  9,
+                  13
+                ]
+              ]
+            }
+          ],
+          "data_provenance": [
+            {
+              "kind": "shader_sample_kernel",
+              "representation": "Poisson-disc offsets",
+              "symbol": "poissonDisc",
+              "producer": null,
+              "producer_confidence": "unknown",
+              "reason": "The shader declares and indexes a Poisson-disc sample array.",
+              "line_ranges": [
+                [
+                  9,
+                  13
+                ]
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "scope": "Selected files counted with SCC 3.7.0 and local embedded-data analysis."
+}

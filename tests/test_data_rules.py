@@ -4,6 +4,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import embedded_data
 import game_metrics as gm
@@ -108,6 +109,72 @@ class TestPayloadRules(unittest.TestCase):
         self.assertEqual(embedded_data.cartridge_visual_rows(raw), set())
 
 
+class TestDataEvidence(unittest.TestCase):
+    def test_classify_reports_counted_ranges_provenance_and_standalone_locations(self):
+        mesh = "\n".join((
+            "static const GLfloat positions[] = {",
+            "  1.0f, 2.0f, 3.0f,",
+            "",
+            "  4.0f, 5.0f, 6.0f,",
+            "};",
+            "static const GLint indices[] = {",
+            "  0,1,0,",
+            "};",
+            "void draw(void) {",
+            "  glVertexPointer(3, GL_FLOAT, 0, positions);",
+            "  glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_INT, indices);",
+            "}",
+        ))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "src").mkdir()
+            (root / "src-graphics").mkdir()
+            (root / "src/mesh.c").write_text(mesh, encoding="utf-8")
+            (root / "src-graphics/mesh.blend").write_bytes(b"BLENDER-v257\0")
+            (root / "logo.svg").write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg" '
+                'xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" inkscape:version="1.2"/>',
+                encoding="utf-8",
+            )
+            with patch.object(gm, "_scc", return_value=[("src/mesh.c", "C", 11), ("logo.svg", "SVG", 1)]):
+                report = gm.report(gm.classify(root))
+                scoped = gm.report(gm.classify(root, versioned={"src/mesh.c", "logo.svg"}))
+
+        item = report["file_evidence"][0]
+        self.assertEqual((item["path"], item["loc"], item["data_loc"]), ("src/mesh.c", 8, 3))
+        self.assertEqual(item["data_evidence"][0]["line_ranges"], [[2, 2], [4, 4], [7, 7]])
+        self.assertEqual(item["data_evidence"][0]["loc"], 3)
+        self.assertIn("75%", item["data_evidence"][0]["reason"])
+        self.assertEqual(item["data_provenance"][0]["kind"], "indexed_mesh")
+        self.assertIsNone(item["data_provenance"][0]["producer"])
+        self.assertEqual(item["data_provenance"][0]["line_ranges"], [[2, 2], [4, 4]])
+        self.assertEqual(item["data_source_candidates"][0]["path"], "src-graphics/mesh.blend")
+        self.assertNotIn("data_source_candidates", scoped["file_evidence"][0])
+        standalone = report["standalone_data_evidence"][0]
+        self.assertEqual((standalone["path"], standalone["data_loc"], standalone["scope"]), ("logo.svg", 1, "file"))
+        self.assertEqual(standalone["provenance"]["producer"], "Inkscape")
+        self.assertEqual((report["total_loc"], report["data_loc"]), (12, 4))
+
+    def test_multiple_types_and_commented_bindings(self):
+        code = b'''static const unsigned char icon[] = {
+0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+};
+static const int finesine[] = {
+12,24,36,48,
+};
+static const GLfloat positions[] = {
+1.0f, 2.0f, 3.0f,
+};
+// glVertexPointer(3, GL_FLOAT, 0, positions);
+// glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_INT, indices);
+'''
+        rules, _ = embedded_data.payload_rows(code, "c")
+        self.assertEqual(
+            [(entry["kind"], entry["line_ranges"]) for entry in embedded_data.provenance(code, "c", rules)],
+            [("raster_image", [[2, 2]]), ("math_lookup_table", [[5, 5]])],
+        )
+
+
 @unittest.skipUnless(shutil.which("scc"), "scc not installed")
 class TestDataIntegration(unittest.TestCase):
     def test_numeric_density_counts_short_source_files(self):
@@ -153,6 +220,8 @@ class TestDataIntegration(unittest.TestCase):
         })
         evidence = {entry["path"]: entry for entry in report["file_evidence"]}
         self.assertEqual(evidence["cart.lua"]["data_rules"], {"TIC-80 visual data": 2})
+        self.assertEqual(evidence["cart.lua"]["data_evidence"][0]["line_ranges"], [[4, 4], [7, 7]])
+        self.assertEqual(evidence["cart.lua"]["data_provenance"][0]["producer"], "TIC-80 project serializer")
         self.assertEqual(evidence["cart.lua"]["loc"], 1)
         self.assertEqual(evidence["sprite.h"]["data_rules"], {"XPM image": 5})
         self.assertEqual((evidence["vendor/picture.h"]["bucket"], evidence["vendor/picture.h"]["data_loc"]),
